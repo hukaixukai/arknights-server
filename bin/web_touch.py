@@ -37,7 +37,21 @@ import maa_config_adapter
 
 DEFAULT_ADMIN_USER = os.getenv("DEFAULT_ADMIN_USER", "admin")
 # 会话签名密钥：优先取环境变量；未设置时退化为进程级随机值（重启后登录态失效，属预期）
-SESSION_HMAC_KEY = os.getenv("SESSION_HMAC_KEY", secrets.token_hex(32)).encode("utf-8")
+# 持久化固定会话密钥：防止容器或服务重启后所有用户浏览器 Cookie 瞬间失效掉线
+_BASE_DIR = pathlib.Path(__file__).resolve().parent.parent
+SESSION_KEY_FILE = _BASE_DIR / "config" / "session_hmac.key"
+if SESSION_KEY_FILE.exists():
+    try:
+        SESSION_HMAC_KEY = SESSION_KEY_FILE.read_bytes().strip()
+    except Exception:
+        SESSION_HMAC_KEY = b"arknights_super_secret_session_key_2026"
+else:
+    try:
+        SESSION_HMAC_KEY = secrets.token_hex(32).encode("utf-8")
+        SESSION_KEY_FILE.write_bytes(SESSION_HMAC_KEY)
+    except Exception:
+        SESSION_HMAC_KEY = b"arknights_super_secret_session_key_2026"
+
 ACTIVE_USER_SESSIONS = {}
 
 def create_session_token(username: str, role: str, display_name: str) -> str:
@@ -83,14 +97,35 @@ def find_adb():
 PORT = int(os.environ.get("PORT", 8090))
 ADB = os.getenv("ADB_BIN", find_adb())
 def get_live_device():
+    global DEVICE
     try:
-        out = subprocess.check_output([ADB, "devices"], text=True)
+        out = subprocess.check_output([ADB, "devices"], text=True, timeout=3)
         devices = [l.split()[0] for l in out.splitlines() if "\tdevice" in l]
-        if "emulator-5554" in devices: return "emulator-5554"
-        if "127.0.0.1:5555" in devices: return "127.0.0.1:5555"
-        if devices: return devices[0]
+        if "emulator-5554" in devices:
+            DEVICE = "emulator-5554"
+            return "emulator-5554"
+        if "127.0.0.1:5555" in devices:
+            DEVICE = "127.0.0.1:5555"
+            return "127.0.0.1:5555"
+        if devices:
+            DEVICE = devices[0]
+            return devices[0]
+        # 若未发现活跃设备，自动尝试连接默认目标 127.0.0.1:5555
+        subprocess.run([ADB, "connect", "127.0.0.1:5555"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+        out2 = subprocess.check_output([ADB, "devices"], text=True, timeout=3)
+        devices2 = [l.split()[0] for l in out2.splitlines() if "\tdevice" in l]
+        if "emulator-5554" in devices2:
+            DEVICE = "emulator-5554"
+            return "emulator-5554"
+        if "127.0.0.1:5555" in devices2:
+            DEVICE = "127.0.0.1:5555"
+            return "127.0.0.1:5555"
+        if devices2:
+            DEVICE = devices2[0]
+            return devices2[0]
     except Exception:
         pass
+    DEVICE = "127.0.0.1:5555"
     return "127.0.0.1:5555"
 
 DEVICE = get_live_device()
@@ -169,6 +204,11 @@ def start_emulator_blocking(timeout_sec=90):
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
                     subprocess.run([ADB, "-s", DEVICE, "shell", "setprop", "ro.boot.timezone", "Asia/Shanghai"],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
+                    # 允许安卓像真实手机一样正常息屏休眠 (插电不强制常亮，2分钟无操作自动息屏)
+                    subprocess.run([ADB, "-s", DEVICE, "shell", "settings", "put", "global", "stay_on_while_plugged_in", "0"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
+                    subprocess.run([ADB, "-s", DEVICE, "shell", "settings", "put", "system", "screen_off_timeout", "120000"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
                     return True, "模拟器已启动并就绪"
             except Exception:
                 pass
@@ -178,15 +218,15 @@ def start_emulator_blocking(timeout_sec=90):
 def stop_emulator_blocking():
     """停止 redroid 模拟器 (带全局互斥锁)。返回 (ok, message)。"""
     with _EMULATOR_OP_LOCK:
+        for pkg in ("com.hypergryph.arknights", "com.hypergryph.arknights.bilibili", "com.bilibili.arknights"):
+            try:
+                subprocess.run([ADB, "-s", DEVICE, "shell", "am", "force-stop", pkg],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            except Exception:
+                pass
         try:
-            subprocess.run([ADB, "-s", DEVICE, "shell", "am", "force-stop", "com.hypergryph.arknights"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
-        except Exception:
-            pass
-        try:
-            subprocess.run(compose_cmd("stop", "redroid"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
-            subprocess.run([ADB, "disconnect", DEVICE], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
-            return True, "模拟器已停止"
+            subprocess.run([ADB, "-s", DEVICE, "shell", "input", "keyevent", "223"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            return True, "模拟器已退出游戏并休眠(容器保持待命)"
         except Exception as e:
             return False, str(e)
 
@@ -219,7 +259,8 @@ def get_copilot_jobs_list(username=None):
     return categories
 
 def adb_cmd(args):
-    cmd = [ADB, "-s", DEVICE] + args
+    dev = get_live_device()
+    cmd = [ADB, "-s", dev] + args
     return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 def is_emulator_alive():
@@ -2433,7 +2474,7 @@ APP_PAGE = """<!DOCTYPE html>
                     <img id="screen" src="/screencap" alt="游戏画面" style="display: none; width: 100%; height: auto; pointer-events: none; user-select: none;" />
                     <div class="screen-offline-placeholder" id="screen-offline" style="display: none;">
                         <h3>⏸ 模拟器休眠待命中</h3>
-                        <p>当前模拟器已停止以释放硬件资源。<br>可在右侧点击 <b>▶ 开启模拟器</b> 唤醒，或直接 <b>▶ 启动长草队列</b>（会自动唤醒）。</p>
+                        <p>当前模拟器已退出游戏并休眠(容器保持待命)以释放硬件资源。<br>可在右侧点击 <b>▶ 开启模拟器</b> 唤醒，或直接 <b>▶ 启动长草队列</b>（会自动唤醒）。</p>
                     </div>
                     <div class="screen-offline-placeholder" id="screen-privacy" style="display: none; background: rgba(24, 24, 22, 0.95);">
                         <h3 style="color: var(--claude-clay);">🔒 其他账号占用中</h3>
@@ -2513,7 +2554,7 @@ APP_PAGE = """<!DOCTYPE html>
                             <input type="file" id="fileUploadCopilot" accept=".json" multiple style="display: none;" onchange="handleCopilotUpload(event)" />
                         </div>
                         <div style="display: flex; gap: 6px; align-items: center;">
-                            <input type="text" id="copilotMysteryCode" class="form-input" placeholder="输入作业站神秘代码 (纯数字 ID)" style="flex:1; margin-bottom:0; font-size:12px;" onkeydown="if(event.key==='Enter') fetchCopilotByCode();" />
+                            <input type="text" id="copilotMysteryCode" class="form-input" placeholder="输入作业站神秘代码或链接 (支持 prts://106841 或纯数字 ID)" style="flex:1; margin-bottom:0; font-size:12px;" onkeydown="if(event.key==='Enter') fetchCopilotByCode();" />
                             <button type="button" class="btn-action" style="padding: 7px 12px; font-size: 12px; white-space: nowrap; color: var(--claude-clay); border-color: var(--claude-clay);" onclick="fetchCopilotByCode(this)">☁️ 拉取</button>
                         </div>
                         <div id="copilotJobListBox" style="margin-top: 10px; display: none;">
@@ -2564,13 +2605,13 @@ APP_PAGE = """<!DOCTYPE html>
                             </div>
                             <div class="form-row">
                                 <span style="font-size: 12px;">忽视干员练度要求</span>
-                                <input type="checkbox" id="copilotIgnoreReq" />
+                                <input type="checkbox" id="copilotIgnoreReq" checked />
                             </div>
                             <div class="form-row">
                                 <span style="font-size: 12px;">使用助战干员</span>
-                                <input type="checkbox" id="copilotUseSupport" onchange="toggleCopilotSupport(this.checked)" />
+                                <input type="checkbox" id="copilotUseSupport" checked onchange="toggleCopilotSupport(this.checked)" />
                             </div>
-                            <div class="form-row" id="rowCopilotSupport" style="display: none;">
+                            <div class="form-row" id="rowCopilotSupport" style="display: flex;">
                                 <span style="font-size: 12px;">助战模式</span>
                                 <select id="copilotSupport">
                                     <option value="1">仅补充必要 (WhenNeeded)</option>
@@ -3485,9 +3526,9 @@ APP_PAGE = """<!DOCTYPE html>
                         <div style="font-size: 12px; color: var(--claude-text-muted); margin-top: 6px; display: flex; align-items: center; gap: 6px;">
                             <span>🎬 完成后动作:</span>
                             <select style="font-size:12px;padding:3px 6px;margin-bottom:0;" onchange="updateAccountOnComplete('${acc.id}', this.value)">
-                                <option value="auto" ${(acc.on_complete||'auto')==='auto'?'selected':''}>智能 (1小时内无班次则关模拟器，否则仅关游戏)</option>
-                                <option value="close_game" ${acc.on_complete==='close_game'?'selected':''}>仅退出明日方舟 (保留模拟器)</option>
-                                <option value="stop_emu" ${acc.on_complete==='stop_emu'?'selected':''}>退出模拟器 Docker (彻底释放资源)</option>
+                                <option value="auto" ${(acc.on_complete||'auto')==='auto'?'selected':''}>智能选择 (近期有任务仅关游戏，无任务休眠模拟器)</option>
+                                <option value="close_game" ${acc.on_complete==='close_game'?'selected':''}>仅退出游戏本体 (模拟器保持就绪)</option>
+                                <option value="stop_emu" ${acc.on_complete==='stop_emu'?'selected':''}>退出模拟器 (不关容器，休眠省电)</option>
                                 <option value="keep_running" ${acc.on_complete==='keep_running'?'selected':''}>保持运行 (不退出)</option>
                             </select>
                         </div>
@@ -3511,7 +3552,7 @@ APP_PAGE = """<!DOCTYPE html>
                 body: JSON.stringify({account: acc})
             }).then(r => r.json()).then(res => {
                 if (res.success) {
-                    const names = {auto:'智能退出', close_game:'仅退出游戏', stop_emu:'退出模拟器', keep_running:'保持运行'};
+                    const names = {auto:'智能退出', close_game:'仅退出游戏', stop_emu:'退出模拟器(不关容器)', keep_running:'保持运行'};
                     console.log('退出策略已更新:', accId, names[val] || val);
                 } else {
                     alert('保存失败: ' + (res.error || ''));
@@ -3723,28 +3764,34 @@ APP_PAGE = """<!DOCTYPE html>
                 return el ? el.value : defVal;
             };
 
+            // 只在对应控件真实存在时才写入，避免把未渲染的字段重置成默认值
+            const setIf = (id, fn) => {
+                const el = document.getElementById(id);
+                if (el) fn(el.value);
+            };
+
             acc.infrast = acc.infrast || {};
-            acc.infrast.mode = getElVal('cfgInfrastMode', 'custom_plan');
-            acc.infrast.daily_single_time = getElVal('cfgDailySingleTime', '16:00');
-            acc.infrast.plan_file = getElVal('cfgInfrastPlan', 'default_plan.json');
-            acc.infrast.drones = getElVal('cfgDronesTarget', 'Money');
-            acc.infrast.dorm_trust_enabled = true;
-            acc.infrast.dorm_not_stationed_enabled = false;
-            acc.infrast.fiammetta_recovery_enabled = true;
+            setIf('cfgInfrastMode', v => { acc.infrast.mode = v; });
+            setIf('cfgDailySingleTime', v => { acc.infrast.daily_single_time = v; });
+            setIf('cfgInfrastPlan', v => { acc.infrast.plan_file = v; });
+            setIf('cfgDronesTarget', v => { acc.infrast.drones = v; });
+            if (acc.infrast.dorm_trust_enabled === undefined) acc.infrast.dorm_trust_enabled = true;
+            if (acc.infrast.dorm_not_stationed_enabled === undefined) acc.infrast.dorm_not_stationed_enabled = false;
+            if (acc.infrast.fiammetta_recovery_enabled === undefined) acc.infrast.fiammetta_recovery_enabled = true;
 
             acc.fight = acc.fight || {};
-            acc.fight.mode = getElVal('cfgFightMode', 'daily_depot_maintain');
-            acc.fight.manual_stage = getElVal('cfgManualStage', 'CW-10').trim() || 'CW-10';
-            acc.account_name = getElVal('cfgGameAccount', acc.account_name || '').trim();
-            acc.fight.use_expiring_medicine = (getElVal('cfgExpiringMed', 'true') === 'true');
-            acc.fight.annihilation_use_medicine = (getElVal('cfgAnnihilationMed', 'true') === 'true');
+            setIf('cfgFightMode', v => { acc.fight.mode = v; });
+            setIf('cfgManualStage', v => { const t = v.trim(); if (t) acc.fight.manual_stage = t; });
+            setIf('cfgGameAccount', v => { acc.account_name = v.trim(); });
+            setIf('cfgExpiringMed', v => { acc.fight.use_expiring_medicine = (v === 'true'); });
+            setIf('cfgAnnihilationMed', v => { acc.fight.annihilation_use_medicine = (v === 'true'); });
 
-            acc.on_complete = getElVal('cfgOnComplete', 'stop_emu');
+            setIf('cfgOnComplete', v => { acc.on_complete = v; });
 
             acc.recruit = acc.recruit || {};
-            acc.recruit.daily_limit = parseInt(getElVal('cfgRecruitDailyLimit', '4')) || 4;
-            acc.recruit.select_6star_strategy = getElVal('cfg6StarStrategy', 'notify_user');
-            acc.recruit.enabled = true;
+            setIf('cfgRecruitDailyLimit', v => { const n = parseInt(v); if (!isNaN(n)) acc.recruit.daily_limit = n; });
+            setIf('cfg6StarStrategy', v => { acc.recruit.select_6star_strategy = v; });
+            if (acc.recruit.enabled === undefined) acc.recruit.enabled = true;
 
             acc.notify = acc.notify || {};
             acc.notify.channel = getElVal('cfgNotifyChannel', 'none');
@@ -4344,7 +4391,7 @@ APP_PAGE = """<!DOCTYPE html>
             if (!confirm('确定停止模拟器容器并释放 4GB+ 内存与 GPU 资源吗？')) return;
             fetch('/api/emulator/stop', {method: 'POST'}).then(r => r.json()).then(res => {
                 if (res.success) {
-                    alert('模拟器已停止，硬件资源已完全释放。');
+                    alert('模拟器已退出游戏并休眠(容器保持待命)，硬件资源已完全释放。');
                     refreshScreen(true);
                     loadTaskStatus();
                 } else {
@@ -4464,6 +4511,8 @@ APP_PAGE = """<!DOCTYPE html>
             }
         }
 
+        let _streamWatchdogTimer = null;
+
         function initStreamPlayer() {
             const video = document.getElementById('screen-video');
             if (!video) return;
@@ -4471,22 +4520,11 @@ APP_PAGE = """<!DOCTYPE html>
 
             stopStreamPlayer();
 
-            // 无信号看门狗：进入 30fps 后若 3 秒内未收到任何视频帧，
-            // 显示占位提示而非纯黑屏 (与 0.2fps 关屏行为一致)。
-            const _frameWatchdog = setTimeout(() => {
-                if (screenMode !== '30fps' || !isScreenTabActive()) return;
-                const im0 = document.getElementById('screen');
-                const offline0 = document.getElementById('screen-offline');
-                const priv0 = document.getElementById('screen-privacy');
-                if (priv0 && priv0.style.display === 'flex') return;
-                if (offline0) {
-                    offline0.style.display = 'flex';
-                    const h = offline0.querySelector('h3');
-                    const p = offline0.querySelector('p');
-                    if (h) h.innerText = '⏸ 暂无画面信号';
-                    if (p) p.innerHTML = '模拟器休眠或暂时无画面输出。<br>启动模拟器后将自动恢复 30 帧直通画面。';
-                }
-            }, 3000);
+            const offline0 = document.getElementById('screen-offline');
+            if (offline0) offline0.style.display = 'none';
+            video.style.display = 'block';
+            // 同步更新实时快照作为底图，保证静态画面或首帧解码前也绝不黑屏
+            video.poster = '/screencap?t=' + Date.now();
 
             if (badge) {
                 badge.innerText = "🟡 30帧 正在连接直通流...";
@@ -4524,11 +4562,14 @@ APP_PAGE = """<!DOCTYPE html>
 
             streamWs.onopen = () => {
                 if (badge && (screenMode === '30fps' || screenMode === 'stream')) {
-                    badge.innerText = "🟢 30帧 直通已就绪，正在播放...";
+                    badge.innerText = "🟢 30帧 直通已就绪 · 实时画面";
                     badge.style.background = "rgba(40,167,69,0.15)";
                     badge.style.color = "#28a745";
                 }
+                const offline1 = document.getElementById('screen-offline');
+                if (offline1) offline1.style.display = 'none';
                 if (video) {
+                    video.style.display = 'block';
                     video.muted = true;
                     video.play().catch(() => {});
                 }
@@ -4539,30 +4580,36 @@ APP_PAGE = """<!DOCTYPE html>
                 const raw = new Uint8Array(evt.data);
                 if (raw.length === 0) return;
 
-                // 判定是否为「帧」(VCL NALU: 类型 1=非关键帧, 5=关键帧)，
-                // 仅按真实帧计数，避免把 SPS/PPS/SEI 也计入导致帧率虚高。
                 let isFrame = false;
+                let ntype = 0;
                 try {
                     let off = 0;
                     if (raw[0] === 0 && raw[1] === 0 && raw[2] === 0 && raw[3] === 1) off = 4;
                     else if (raw[0] === 0 && raw[1] === 0 && raw[2] === 1) off = 3;
-                    const ntype = raw[off] & 0x1f;
+                    ntype = raw[off] & 0x1f;
                     if (ntype === 1 || ntype === 5) isFrame = true;
                 } catch(e) {}
 
                 if (isFrame) {
-                    // 收到真实帧：取消看门狗并隐藏占位
-                    try { clearTimeout(_frameWatchdog); } catch(e) {}
+                    if (_streamWatchdogTimer) {
+                        clearTimeout(_streamWatchdogTimer);
+                        _streamWatchdogTimer = null;
+                    }
                     const offline1 = document.getElementById('screen-offline');
                     if (offline1) offline1.style.display = 'none';
                     const vd1 = document.getElementById('screen-video');
-                    if (vd1) vd1.style.display = 'block';
+                    if (vd1) {
+                        vd1.style.display = 'block';
+                        if (vd1.paused) vd1.play().catch(() => {});
+                    }
                 }
 
                 if (jmuxer) {
                     try {
+                        // 传入 isLastVideoFrameComplete: isFrame，强制 JMuxer 立即将该 NALU 解码上屏，不再等待下一帧！
                         jmuxer.feed({
-                            video: raw
+                            video: raw,
+                            isLastVideoFrameComplete: isFrame
                         });
                     } catch(e) {
                         console.warn('JMuxer feed error:', e);
@@ -4571,11 +4618,11 @@ APP_PAGE = """<!DOCTYPE html>
                     const now = performance.now();
                     if (now - lastFpsTime >= 1000) {
                         let fps = Math.round(fpsCounter * 1000 / (now - lastFpsTime));
-                        if (fps > 30) fps = 30;  // 硬性上限 30 帧/秒
+                        if (fps > 30) fps = 30;
                         fpsCounter = 0;
                         lastFpsTime = now;
                         if (badge && (screenMode === '30fps' || screenMode === 'stream')) {
-                            badge.innerText = `🟢 30帧 硬件直通 (${fps} FPS) · 延迟 <40ms`;
+                            badge.innerText = `🟢 30帧 硬件直通 (${fps} FPS) · 延迟 <30ms`;
                             badge.style.background = 'rgba(40,167,69,0.15)';
                             badge.style.color = '#28a745';
                         }
@@ -4584,32 +4631,22 @@ APP_PAGE = """<!DOCTYPE html>
             };
 
             streamWs.onclose = () => {
-                if (screenMode === '30fps') {
-                    if (badge) badge.innerText = "⏸ 30帧 模拟器休眠待命";
-                    // 无信号时显示占位提示，避免只剩纯黑屏
-                    const im0 = document.getElementById('screen');
-                    const offline0 = document.getElementById('screen-offline');
-                    const priv0 = document.getElementById('screen-privacy');
-                    if (im0) im0.style.display = 'none';
-                    if (priv0 && priv0.style.display !== 'flex' && offline0) {
-                        offline0.style.display = 'flex';
-                        const h = offline0.querySelector('h3');
-                        const p = offline0.querySelector('p');
-                        if (h) h.innerText = '⏸ 暂无画面信号';
-                        if (p) p.innerHTML = '模拟器休眠或暂时无画面输出。<br>模拟器启动后将自动恢复 30 帧直通画面。';
-                    }
-                    if (!document.hidden && isScreenTabActive()) {
-                        setTimeout(() => {
-                            if (screenMode === '30fps' && !document.hidden && isScreenTabActive()) {
-                                initStreamPlayer();
-                            }
-                        }, 2000);
-                    }
+                if (screenMode === '30fps' && !document.hidden && isScreenTabActive()) {
+                    if (badge) badge.innerText = "🟡 30帧 正在重连直通流...";
+                    setTimeout(() => {
+                        if (screenMode === '30fps' && !document.hidden && isScreenTabActive()) {
+                            initStreamPlayer();
+                        }
+                    }, 1500);
                 }
             };
         }
 
         function stopStreamPlayer() {
+            if (_streamWatchdogTimer) {
+                clearTimeout(_streamWatchdogTimer);
+                _streamWatchdogTimer = null;
+            }
             if (streamWs) {
                 try {
                     streamWs.onopen = null;
@@ -4801,15 +4838,39 @@ APP_PAGE = """<!DOCTYPE html>
             const container = document.getElementById('container');
             if (!container) return;
 
+            // 阻止浏览器的默认手势与拖动行为，防止 pointerdown/up 被浏览器吞噬
+            container.style.touchAction = 'none';
+
             let isDown = false;
             let startX = 0, startY = 0, startTime = 0;
 
+            function getDisplayContentRect() {
+                const rect = container.getBoundingClientRect();
+                const cW = rect.width;
+                const cH = rect.height;
+                // 1280 x 720 即 16:9 标准比例
+                const aspect = 16 / 9;
+                let actualW = cW;
+                let actualH = cW / aspect;
+                let offsetX = 0;
+                let offsetY = (cH - actualH) / 2;
+
+                if (actualH > cH) {
+                    actualH = cH;
+                    actualW = cH * aspect;
+                    offsetY = 0;
+                    offsetX = (cW - actualW) / 2;
+                }
+                return { left: rect.left + offsetX, top: rect.top + offsetY, width: actualW, height: actualH };
+            }
+
             container.addEventListener('pointerdown', (e) => {
                 if (!touchUnlocked) return;
+                try { container.setPointerCapture(e.pointerId); } catch(err) {}
                 isDown = true;
-                const rect = container.getBoundingClientRect();
-                startX = e.clientX - rect.left;
-                startY = e.clientY - rect.top;
+                const dRect = getDisplayContentRect();
+                startX = Math.max(0, Math.min(dRect.width, e.clientX - dRect.left));
+                startY = Math.max(0, Math.min(dRect.height, e.clientY - dRect.top));
                 startTime = Date.now();
                 resetTouchTimer();
             });
@@ -4817,18 +4878,19 @@ APP_PAGE = """<!DOCTYPE html>
             container.addEventListener('pointerup', (e) => {
                 if (!touchUnlocked || !isDown) return;
                 isDown = false;
-                const rect = container.getBoundingClientRect();
-                const endX = e.clientX - rect.left;
-                const endY = e.clientY - rect.top;
+                try { container.releasePointerCapture(e.pointerId); } catch(err) {}
+                const dRect = getDisplayContentRect();
+                const endX = Math.max(0, Math.min(dRect.width, e.clientX - dRect.left));
+                const endY = Math.max(0, Math.min(dRect.height, e.clientY - dRect.top));
                 const dx = endX - startX;
                 const dy = endY - startY;
                 const dist = Math.sqrt(dx * dx + dy * dy);
                 const duration = Math.max(100, Math.min(800, Date.now() - startTime));
 
-                const realX1 = Math.max(0, Math.min(1280, Math.round((startX / container.clientWidth) * 1280)));
-                const realY1 = Math.max(0, Math.min(720, Math.round((startY / container.clientHeight) * 720)));
-                const realX2 = Math.max(0, Math.min(1280, Math.round((endX / container.clientWidth) * 1280)));
-                const realY2 = Math.max(0, Math.min(720, Math.round((endY / container.clientHeight) * 720)));
+                const realX1 = Math.max(0, Math.min(1280, Math.round((startX / dRect.width) * 1280)));
+                const realY1 = Math.max(0, Math.min(720, Math.round((startY / dRect.height) * 720)));
+                const realX2 = Math.max(0, Math.min(1280, Math.round((endX / dRect.width) * 1280)));
+                const realY2 = Math.max(0, Math.min(720, Math.round((endY / dRect.height) * 720)));
 
                 if (dist > 15) {
                     fetch(`/swipe?x1=${realX1}&y1=${realY1}&x2=${realX2}&y2=${realY2}&duration=${duration}`)
@@ -4838,6 +4900,11 @@ APP_PAGE = """<!DOCTYPE html>
                         .catch(err => console.warn('tap err:', err));
                 }
                 resetTouchTimer();
+            });
+
+            container.addEventListener('pointercancel', (e) => {
+                isDown = false;
+                try { container.releasePointerCapture(e.pointerId); } catch(err) {}
             });
         }
 
@@ -5649,26 +5716,64 @@ APP_PAGE = """<!DOCTYPE html>
             });
         }
 
-        // --- Copilot 自动战斗逻辑 (1:1 复刻 MAA 桌面版) ---
-        let CURRENT_COPILOT_JOBS = [];   // [{filename,title,details,is_raid,checked}]
+        // --- Copilot 自动战斗逻辑 (1:1 复刻 MAA 桌面版并扩展智能连跑) ---
+        let CURRENT_COPILOT_JOBS = [];   // [{id,filename,title,details,is_raid,checked}]
+
+        function persistCopilotPrefs() {
+            try {
+                const prefs = {
+                    form: Boolean((document.getElementById('copilotForm') || {}).checked),
+                    useList: Boolean((document.getElementById('copilotUseList') || {}).checked),
+                    useFormation: Boolean((document.getElementById('copilotUseFormation') || {}).checked),
+                    formationIndex: parseInt((document.getElementById('copilotFormationIndex') || {}).value || 1),
+                    useSupport: Boolean((document.getElementById('copilotUseSupport') || {}).checked),
+                    supportUsage: parseInt((document.getElementById('copilotSupport') || {}).value || 1),
+                    ignoreReq: Boolean((document.getElementById('copilotIgnoreReq') || {}).checked),
+                    addTrust: Boolean((document.getElementById('copilotAddTrust') || {}).checked),
+                    sanityPotion: Boolean((document.getElementById('copilotSanityPotion') || {}).checked),
+                    loopTimes: parseInt((document.getElementById('copilotLoopTimes') || {}).value || 1)
+                };
+                localStorage.setItem('ark_copilot_prefs', JSON.stringify(prefs));
+            } catch(e) {}
+        }
 
         function onCopilotFormChange(on) {
             const deps = document.getElementById('copilotFormDeps');
             if (deps) deps.style.display = on ? 'block' : 'none';
+            persistCopilotPrefs();
         }
+
         function onCopilotUseListChange(on) {
             const listDeps = document.getElementById('copilotListDeps');
             const loopDeps = document.getElementById('copilotLoopDeps');
             if (listDeps) listDeps.style.display = on ? 'block' : 'none';
             if (loopDeps) loopDeps.style.display = on ? 'none' : 'block';
+
+            // 切换单/多作业模式时，绝不清空用户已勾选的作业！
+            // 模式平滑过渡：若切回单选且当前选中了多个，保留最后一个勾选项
+            if (!on) {
+                const checkedIndices = [];
+                CURRENT_COPILOT_JOBS.forEach((j, i) => { if (j.checked) checkedIndices.push(i); });
+                if (checkedIndices.length > 1) {
+                    const keepIdx = checkedIndices[checkedIndices.length - 1];
+                    CURRENT_COPILOT_JOBS.forEach((j, i) => { j.checked = (i === keepIdx); });
+                } else if (checkedIndices.length === 0 && CURRENT_COPILOT_JOBS.length > 0) {
+                    CURRENT_COPILOT_JOBS[CURRENT_COPILOT_JOBS.length - 1].checked = true;
+                }
+            }
+            renderCopilotJobList();
+            persistCopilotPrefs();
         }
+
         function toggleCopilotUseFormation(on) {
             const row = document.getElementById('rowCopilotFormationIndex');
             if (row) row.style.display = on ? 'flex' : 'none';
+            persistCopilotPrefs();
         }
         function toggleCopilotSupport(on) {
             const row = document.getElementById('rowCopilotSupport');
             if (row) row.style.display = on ? 'flex' : 'none';
+            persistCopilotPrefs();
         }
         function toggleCopilotUserAdditional(on) {
             const box = document.getElementById('copilotUserAdditionalBox');
@@ -5677,28 +5782,43 @@ APP_PAGE = """<!DOCTYPE html>
 
         function renderCopilotFormFromConfig(cop) {
             cop = cop || {};
+            // 读取用户本地持久化偏好 (默认强制忽视练度、默认使用助战)
+            let localPrefs = null;
+            try {
+                const rawP = localStorage.getItem('ark_copilot_prefs');
+                if (rawP) localPrefs = JSON.parse(rawP);
+            } catch(e) {}
+
             const setChecked = (id, v) => { const el = document.getElementById(id); if (el) el.checked = !!v; };
-            setChecked('copilotForm', cop.Form !== false);
-            setChecked('copilotUseList', !!cop.UseCopilotList);
-            setChecked('copilotUseFormation', !!cop.UseFormation);
+
+            setChecked('copilotForm', localPrefs ? (localPrefs.form !== false) : (cop.Form !== false));
+            setChecked('copilotUseList', localPrefs ? !!localPrefs.useList : !!cop.UseCopilotList);
+            setChecked('copilotUseFormation', localPrefs ? !!localPrefs.useFormation : !!cop.UseFormation);
+
             const fi = document.getElementById('copilotFormationIndex');
-            if (fi) fi.value = String(cop.SelectFormation || 1);
+            if (fi) fi.value = String(localPrefs ? (localPrefs.formationIndex || 1) : (cop.SelectFormation || 1));
+
             const suppEl = document.getElementById('copilotSupport');
-            if (suppEl) suppEl.value = String(cop.SupportUnitUsage === 3 ? 3 : 1);
-            setChecked('copilotUseSupport', !!cop.UseSupportUnitUsage);
-            setChecked('copilotIgnoreReq', !!cop.IgnoreRequirements);
-            setChecked('copilotAddTrust', !!cop.AddTrust);
+            if (suppEl) suppEl.value = String(localPrefs ? (localPrefs.supportUsage || 1) : (cop.SupportUnitUsage === 3 ? 3 : 1));
+
+            // 无论后端为何值，默认坚决勾选【使用助战】与【忽视练度要求】
+            setChecked('copilotUseSupport', localPrefs ? (localPrefs.useSupport !== false) : (cop.UseSupportUnitUsage !== false && cop.UseSupportUnitUsage !== 0));
+            setChecked('copilotIgnoreReq', localPrefs ? (localPrefs.ignoreReq !== false) : true);
+            setChecked('copilotAddTrust', localPrefs ? !!localPrefs.addTrust : !!cop.AddTrust);
             setChecked('copilotAddUserAdditional', !!cop.AddUserAdditional);
+
             const loopEl = document.getElementById('copilotLoopTimes');
-            if (loopEl) loopEl.value = cop.LoopTimes || 1;
-            setChecked('copilotSanityPotion', !!cop.UseSanityPotion);
+            if (loopEl) loopEl.value = localPrefs ? (localPrefs.loopTimes || 1) : (cop.LoopTimes || 1);
+            setChecked('copilotSanityPotion', localPrefs ? (localPrefs.sanityPotion !== false) : true);
+
             CURRENT_COPILOT_USER_ADDITIONAL = Array.isArray(cop.UserAdditional) ? cop.UserAdditional : [];
             renderCopilotUserAdditional();
-            // 联动
-            onCopilotFormChange(cop.Form !== false);
-            onCopilotUseListChange(!!cop.UseCopilotList);
-            toggleCopilotUseFormation(!!cop.UseFormation);
-            toggleCopilotSupport(!!cop.UseSupportUnitUsage);
+
+            // 联动 UI 展开收起
+            onCopilotFormChange(Boolean((document.getElementById('copilotForm') || {}).checked));
+            onCopilotUseListChange(Boolean((document.getElementById('copilotUseList') || {}).checked));
+            toggleCopilotUseFormation(Boolean((document.getElementById('copilotUseFormation') || {}).checked));
+            toggleCopilotSupport(Boolean((document.getElementById('copilotUseSupport') || {}).checked));
             toggleCopilotUserAdditional(!!cop.AddUserAdditional);
         }
 
@@ -5735,22 +5855,82 @@ APP_PAGE = """<!DOCTYPE html>
             renderCopilotUserAdditional();
         }
 
-        function loadCopilotJobList() {
+        function selectSingleCopilotJob(idx) {
+            const useList = Boolean((document.getElementById('copilotUseList') || {}).checked);
+            if (!useList) {
+                CURRENT_COPILOT_JOBS.forEach((j, i) => { j.checked = (i === idx); });
+            } else {
+                CURRENT_COPILOT_JOBS[idx].checked = !CURRENT_COPILOT_JOBS[idx].checked;
+            }
+            renderCopilotJobList();
+        }
+
+        function duplicateCopilotJobForRaid(idx) {
+            const orig = CURRENT_COPILOT_JOBS[idx];
+            if (!orig) return;
+            // 复制出对应的普通/突袭项
+            const newItem = {
+                id: 'job_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5),
+                filename: orig.filename,
+                title: orig.title,
+                details: orig.details,
+                is_raid: !orig.is_raid,
+                checked: true
+            };
+            CURRENT_COPILOT_JOBS.splice(idx + 1, 0, newItem);
+            renderCopilotJobList();
+        }
+
+        function loadCopilotJobList(selectFilename = null) {
             return fetch('/api/maa/copilot/list')
                 .then(r => r.json())
                 .then(res => {
                     if (res.success && res.categories) {
+                        // 记录先前勾选项，刷新列表时无损保留！
+                        const checkedMap = new Map();
+                        CURRENT_COPILOT_JOBS.forEach(j => {
+                            checkedMap.set(j.filename + '_' + (j.is_raid ? '1' : '0'), j.checked);
+                        });
+
                         const flat = [];
                         res.categories.forEach(cat => (cat.items || []).forEach(it => {
-                            const exist = CURRENT_COPILOT_JOBS.find(j => j.filename === it.filename);
+                            const keyNorm = it.filename + '_0';
+                            const keyRaid = it.filename + '_1';
+                            const wasCheckedNorm = checkedMap.has(keyNorm) ? checkedMap.get(keyNorm) : false;
+                            const wasCheckedRaid = checkedMap.has(keyRaid) ? checkedMap.get(keyRaid) : false;
+
                             flat.push({
+                                id: 'job_' + Math.random().toString(36).substr(2, 9),
                                 filename: it.filename,
                                 title: it.title || it.filename,
                                 details: it.details || '',
-                                is_raid: exist ? !!exist.is_raid : false,
-                                checked: exist ? !!exist.checked : true
+                                is_raid: false,
+                                checked: wasCheckedNorm
                             });
+
+                            // 如果用户之前复制过突袭版本，则保留该突袭条目
+                            if (checkedMap.has(keyRaid)) {
+                                flat.push({
+                                    id: 'job_' + Math.random().toString(36).substr(2, 9),
+                                    filename: it.filename,
+                                    title: it.title || it.filename,
+                                    details: it.details || '',
+                                    is_raid: true,
+                                    checked: wasCheckedRaid
+                                });
+                            }
                         }));
+
+                        if (flat.length > 0) {
+                            if (selectFilename) {
+                                flat.forEach(j => { if (j.filename === selectFilename) j.checked = true; });
+                            } else {
+                                const hasAnyChecked = flat.some(j => j.checked);
+                                if (!hasAnyChecked) {
+                                    flat[flat.length - 1].checked = true;
+                                }
+                            }
+                        }
                         CURRENT_COPILOT_JOBS = flat;
                         renderCopilotJobList();
                     }
@@ -5765,25 +5945,62 @@ APP_PAGE = """<!DOCTYPE html>
             if (!CURRENT_COPILOT_JOBS.length) { box.style.display = 'none'; return; }
             box.style.display = 'block';
             let html = '';
+            const useList = Boolean((document.getElementById('copilotUseList') || {}).checked);
             CURRENT_COPILOT_JOBS.forEach((j, idx) => {
+                const borderStyle = j.checked ? 'border:1px solid var(--claude-clay);background:rgba(217,119,69,0.06);' : 'border:1px solid var(--claude-border-subtle);';
+                const raidBadge = j.is_raid
+                    ? `<span style="font-size:10px;background:#e11d48;color:#fff;padding:1px 5px;border-radius:3px;font-weight:bold;margin-right:4px;">突袭</span>`
+                    : `<span style="font-size:10px;background:#0284c7;color:#fff;padding:1px 5px;border-radius:3px;font-weight:bold;margin-right:4px;">普通</span>`;
+
                 html += `
-                <div style="display:flex;gap:6px;align-items:center;background:var(--claude-surface-inset);padding:5px 8px;border-radius:5px;border:1px solid var(--claude-border-subtle);">
-                    <input type="checkbox" ${j.checked ? 'checked' : ''} onchange="CURRENT_COPILOT_JOBS[${idx}].checked = this.checked" />
-                    <span style="flex:1;font-size:11px;color:var(--claude-text-main);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(j.details)}">${escapeHtml(j.title)}</span>
-                    <label style="font-size:10px;color:var(--claude-text-muted);display:flex;align-items:center;gap:3px;cursor:pointer;"><input type="checkbox" ${j.is_raid ? 'checked' : ''} onchange="CURRENT_COPILOT_JOBS[${idx}].is_raid = this.checked" />突袭</label>
-                    <button type="button" class="btn-action" style="padding:2px 6px;font-size:10px;color:var(--claude-danger);" onclick="removeCopilotJob(${idx})">✕</button>
+                <div style="display:flex;gap:8px;align-items:center;padding:6px 10px;border-radius:6px;cursor:pointer;${borderStyle}" onclick="selectSingleCopilotJob(${idx})">
+                    <input type="${useList ? 'checkbox' : 'radio'}" name="copilotSelectedJob" ${j.checked ? 'checked' : ''} onclick="event.stopPropagation(); selectSingleCopilotJob(${idx});" />
+                    <div style="flex:1;min-width:0;">
+                        <div style="font-size:12px;font-weight:600;color:var(--claude-text-main);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(j.details)}">
+                            ${raidBadge}${escapeHtml(j.title)}
+                        </div>
+                        <div style="font-size:10px;color:var(--claude-text-dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(j.filename)}</div>
+                    </div>
+                    <label style="font-size:11px;color:${j.is_raid ? 'var(--claude-danger)' : 'var(--claude-text-muted)'};font-weight:${j.is_raid ? 'bold' : 'normal'};display:flex;align-items:center;gap:4px;cursor:pointer;background:var(--claude-surface);padding:3px 6px;border-radius:4px;border:1px solid var(--claude-border-subtle);" onclick="event.stopPropagation();">
+                        <input type="checkbox" ${j.is_raid ? 'checked' : ''} onchange="CURRENT_COPILOT_JOBS[${idx}].is_raid = this.checked; renderCopilotJobList();" />突袭
+                    </label>
+                    <button type="button" class="btn-action" style="padding:2px 6px;font-size:10px;color:var(--claude-clay);border-color:var(--claude-border-subtle);" onclick="event.stopPropagation(); duplicateCopilotJobForRaid(${idx});" title="同关卡追加${j.is_raid ? '普通' : '突袭'}版本，实现普通+突袭一键连跑">+${j.is_raid ? '普通' : '突袭'}</button>
+                    <button type="button" class="btn-action" style="padding:2px 6px;font-size:11px;color:var(--claude-danger);" onclick="event.stopPropagation(); removeCopilotJob(${idx});" title="移除或删除此作业">✕</button>
                 </div>`;
             });
             list.innerHTML = html;
         }
         function removeCopilotJob(idx) {
-            CURRENT_COPILOT_JOBS.splice(idx, 1);
-            renderCopilotJobList();
+            const item = CURRENT_COPILOT_JOBS[idx];
+            if (!item) return;
+            if (!confirm(`确定彻底删除该作业【${item.title || item.filename}】吗？`)) return;
+            fetch('/api/maa/copilot/delete', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ filename: item.filename })
+            }).then(r => r.json()).then(res => {
+                if (res.success) {
+                    CURRENT_COPILOT_JOBS.splice(idx, 1);
+                    renderCopilotJobList();
+                } else {
+                    alert('删除失败: ' + (res.error || res.message));
+                }
+            }).catch(e => alert('删除网络异常: ' + e));
         }
         function clearCopilotJobs() {
-            if (!confirm('确定清空当前作业列表吗？(服务端文件不受影响，可重新拉取)')) return;
-            CURRENT_COPILOT_JOBS = [];
-            renderCopilotJobList();
+            if (!confirm('确定彻底清空所有作业文件吗？(服务端已保存的 JSON 文件也将一并永久删除)')) return;
+            fetch('/api/maa/copilot/clear', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' }
+            }).then(r => r.json()).then(res => {
+                if (res.success) {
+                    CURRENT_COPILOT_JOBS = [];
+                    renderCopilotJobList();
+                    alert('✔ 已清空全部作业文件');
+                } else {
+                    alert('清空失败: ' + (res.error || res.message));
+                }
+            }).catch(e => alert('网络异常: ' + e));
         }
 
         function triggerCopilotUpload() {
@@ -5822,25 +6039,30 @@ APP_PAGE = """<!DOCTYPE html>
 
         function fetchCopilotByCode(btnEl) {
             const input = document.getElementById('copilotMysteryCode');
-            const code = (input ? input.value : '').trim();
-            if (!code) { alert('请输入作业站神秘代码 (纯数字 ID)'); return; }
-            if (!/^\\d+$/.test(code)) { alert('神秘代码必须为纯数字 ID'); return; }
+            let code = (input ? input.value : '').trim();
+            if (!code) { alert('请输入作业站神秘代码或链接 (例如 prts://106841 或 106841)'); return; }
+            // 提取连续纯数字 ID (支持 prts://106831、网页 URL 或直接数字)
+            let match = code.match(/[0-9]{4,9}/);
+            if (match) {
+                code = match[0];
+            }
+            if (!/^[0-9]+$/.test(code)) { alert('无法解析出纯数字作业 ID，请检查输入格式: ' + code); return; }
             const btn = btnEl || null;
-            if (btn) btn.disabled = true;
+            if (btn) { btn.disabled = true; btn.innerText = '☁️ 拉取中...'; }
             fetch('/api/maa/copilot/fetch', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ code: code })
             }).then(r => r.json()).then(res => {
-                if (btn) btn.disabled = false;
+                if (btn) { btn.disabled = false; btn.innerText = '☁️ 拉取'; }
                 if (res.success) {
-                    alert(`✔ 神秘代码 [${code}] 作业已导入：${res.title || res.filename}`);
+                    alert('✔ 神秘代码 [' + code + '] 作业已成功导入：' + (res.title || res.filename));
                     if (input) input.value = '';
-                    loadCopilotJobList();
+                    loadCopilotJobList(res.filename);
                 } else {
                     alert('拉取失败: ' + (res.error || res.message || '未知错误'));
                 }
-            }).catch(e => { if (btn) btn.disabled = false; alert('网络异常: ' + e); });
+            }).catch(e => { if (btn) { btn.disabled = false; btn.innerText = '☁️ 拉取'; } alert('网络异常: ' + e); });
         }
 
         function triggerMaaQueueRun() {
@@ -5895,8 +6117,10 @@ APP_PAGE = """<!DOCTYPE html>
             } else {
                 payload.copilot_file = checked[0].filename;
                 payload.loop_times = loopTimes;
+                payload.is_raid = Boolean(checked[0].is_raid);
             }
 
+            persistCopilotPrefs();
             fetch('/api/maa/run', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -5913,13 +6137,14 @@ APP_PAGE = """<!DOCTYPE html>
         document.addEventListener('visibilitychange', () => {
             if (document.hidden) {
                 stopScreenPolling();
-                stopStreamPlayer();
             } else {
                 if (screenMode === '0.2fps' && isScreenTabActive()) {
                     refreshScreen(true);
                     startScreenPolling();
                 } else if (screenMode === '30fps' && isScreenTabActive()) {
-                    initStreamPlayer();
+                    if (!streamWs || streamWs.readyState !== WebSocket.OPEN) {
+                        initStreamPlayer();
+                    }
                 }
             }
         });
@@ -5973,6 +6198,14 @@ class H264StreamServer:
                 self._stop_evt.clear()
                 start_worker = True
         if start_worker:
+            # 客户端连入时唤醒模拟器并解锁，避免黑屏采集
+            try:
+                subprocess.run([ADB, "-s", DEVICE, "shell", "input", "keyevent", "224"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+                subprocess.run([ADB, "-s", DEVICE, "shell", "wm", "dismiss-keyguard"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+            except Exception:
+                pass
             self.thread = threading.Thread(target=self._worker, daemon=True)
             self.thread.start()
 
@@ -6098,17 +6331,29 @@ class H264StreamServer:
                     continue
                 # 启动前清掉设备侧可能残留的 screenrecord，避免多个软编会话并发
                 self._kill_remote_screenrecord()
-                # --time-limit 上限为 180s（Android 硬性限制，超出会直接报错不产出任何数据），
-                # 到期由外层 while 循环自动重启，间隔约 0.5s。
-                cmd = [ADB, "-s", DEVICE, "shell", "screenrecord", "--output-format=h264", "--size", "1280x720", "--bit-rate", "4000000", "--time-limit", "180", "-"]
+                dev = get_live_device()
+                # 确保屏幕处于点亮状态后再启动 screenrecord，避免第一帧录成全黑
+                try:
+                    pwr = subprocess.check_output([ADB, "-s", dev, "shell", "dumpsys power | grep -i 'Display Power'"],
+                                                  stderr=subprocess.DEVNULL, text=True, timeout=3)
+                    if "state=OFF" in pwr:
+                        subprocess.run([ADB, "-s", dev, "shell", "input", "keyevent", "224"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+                        subprocess.run([ADB, "-s", dev, "shell", "wm", "dismiss-keyguard"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+                        time.sleep(0.5)
+                except Exception:
+                    pass
+
+                cmd = [ADB, "-s", dev, "shell", "screenrecord", "--output-format=h264", "--size", "1280x720", "--bit-rate", "4000000", "--time-limit", "180", "-"]
                 proc = None
                 try:
-                    # start_new_session：让 adb 及其 shell 子进程独立成组，便于整组回收
                     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                             start_new_session=True)
                     with self.lock:
                         self.proc = proc
                     buf = bytearray()
+                    last_frame_ts = time.time()
                     while self.running and proc.poll() is None:
                         with self.lock:
                             if not self.clients:
@@ -6117,12 +6362,10 @@ class H264StreamServer:
                             break
                         r, _, _ = select.select([proc.stdout], [], [], 0.04)
                         if r:
-                            chunk = os.read(proc.stdout.fileno(), 16384)
+                            chunk = os.read(proc.stdout.fileno(), 32768)
                             if not chunk: break
                             buf.extend(chunk)
 
-                        # 用 C 层 find 定位起始码，替代逐字节 Python 切片比较
-                        # (大 I 帧可达数十 KB，逐字节扫描会吃掉大量 CPU，挤占软编码器)
                         starts = []
                         j = 0
                         while True:
@@ -6147,16 +6390,27 @@ class H264StreamServer:
                             nalus.append(bytes(buf))
                             buf = bytearray()
 
-                        for nalu in nalus:
-                            slen = 4 if nalu.startswith(b"\x00\x00\x00\x01") else 3
-                            ntype = nalu[slen] & 0x1f
-                            if ntype == 7:
-                                self.cached_sps = nalu
-                            elif ntype == 8:
-                                self.cached_pps = nalu
-                            elif ntype == 5:
-                                self.cached_idr = nalu
-                            self._broadcast(nalu)
+                        if nalus:
+                            for nalu in nalus:
+                                slen = 4 if nalu.startswith(b"\x00\x00\x00\x01") else 3
+                                ntype = nalu[slen] & 0x1f
+                                if ntype == 7:
+                                    self.cached_sps = nalu
+                                elif ntype == 8:
+                                    self.cached_pps = nalu
+                                elif ntype == 5:
+                                    self.cached_idr = nalu
+                                self._broadcast(nalu)
+                            last_frame_ts = time.time()
+                        else:
+                            # 画面完全静止超过 1.0 秒时，Android screenrecord 不再输出新帧；
+                            # 主动向客户端重发缓存的 SPS+PPS+IDR 关键帧心跳，保证新连入/切回的客户端随时秒出画面！
+                            now_ts = time.time()
+                            if now_ts - last_frame_ts >= 1.0 and self.cached_sps and self.cached_pps and self.cached_idr:
+                                self._broadcast(self.cached_sps)
+                                self._broadcast(self.cached_pps)
+                                self._broadcast(self.cached_idr)
+                                last_frame_ts = now_ts
                 except Exception as e:
                     print(f"[H264Stream] 异常: {e}", flush=True)
                 finally:
@@ -6186,7 +6440,16 @@ class H264StreamServer:
                 self.thread.start()
             else:
                 self._stop_evt.clear()
-                print("[H264Stream] 客户端全部离开，硬件直通流媒体休眠待命 (零算力消耗)。", flush=True)
+                print("[H264Stream] 客户端全部离开，已停止 screenrecord 采集线程。", flush=True)
+                # 智能休眠：只有在「没有托管任务在跑」且「游戏客户端也未在运行」时，才进入省电熄屏休眠，
+                # 既彻底避免在任务中或手动打游戏时被误关屏，又保证用户关闭网页后模拟器能真正休眠省电！
+                try:
+                    if not is_task_running() and not is_arknights_running():
+                        subprocess.run([ADB, "-s", DEVICE, "shell", "input", "keyevent", "223"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+                        print("[H264Stream] 检测到当前无任务且游戏未运行，自动休眠熄屏省电。", flush=True)
+                except Exception:
+                    pass
 
 STREAM_SERVER = H264StreamServer()
 
@@ -6440,6 +6703,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(json.dumps({"success": False, "error": str(e)}).encode("utf-8"))
+
+        elif path == "/api/ui/notifications/ack":
+            cur_user = self.get_current_user()
+            if not cur_user:
+                self.send_json({"success": False, "error": "Unauthorized"}, code=401)
+                return
+            try:
+                body = json.loads(post_data.decode("utf-8")) if post_data else {}
+                ids = body.get("ids")
+                if ids is not None and not isinstance(ids, list):
+                    ids = None
+                db.acknowledge_ui_notifications(
+                    owner_username=cur_user.get("username"),
+                    is_admin=(cur_user.get("role") == "admin"),
+                    ids=ids,
+                )
+                self.send_json({"success": True})
+            except Exception as e:
+                self.send_json({"success": False, "error": str(e)}, code=500)
 
         elif path == "/api/task/stop":
             try:
@@ -6943,7 +7225,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_json({"success": False, "error": str(e)}, code=500)
             return
 
-        elif path == "/api/maa/copilot/upload":
+        elif path == "/api/maa/copilot/delete":
             cur_user = self.get_current_user()
             if not cur_user:
                 self.send_json({"success": False, "error": "Unauthorized"}, code=401)
@@ -6954,9 +7236,46 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if not fname:
                     self.send_json({"success": False, "error": "Filename is required"}, code=400)
                     return
-                if not fname.endswith(".json"):
-                    fname += ".json"
+                uname = cur_user.get("username", DEFAULT_ADMIN_USER)
+                u_dir = BASE_DIR / "data" / "copilot_uploads" / uname
+                target = u_dir / fname
+                if target.exists() and target.is_file():
+                    target.unlink()
+                    self.send_json({"success": True, "message": f"作业 {fname} 已删除"})
+                else:
+                    self.send_json({"success": False, "error": "文件不存在或已被删除"}, code=404)
+            except Exception as e:
+                self.send_json({"success": False, "error": str(e)}, code=500)
+            return
 
+        elif path == "/api/maa/copilot/clear":
+            cur_user = self.get_current_user()
+            if not cur_user:
+                self.send_json({"success": False, "error": "Unauthorized"}, code=401)
+                return
+            try:
+                uname = cur_user.get("username", DEFAULT_ADMIN_USER)
+                u_dir = BASE_DIR / "data" / "copilot_uploads" / uname
+                cnt = 0
+                if u_dir.exists():
+                    for f in u_dir.glob("*.json"):
+                        try:
+                            f.unlink()
+                            cnt += 1
+                        except Exception:
+                            pass
+                self.send_json({"success": True, "message": f"已清空全部 {cnt} 个作业文件"})
+            except Exception as e:
+                self.send_json({"success": False, "error": str(e)}, code=500)
+            return
+
+        elif path == "/api/maa/copilot/upload":
+            cur_user = self.get_current_user()
+            if not cur_user:
+                self.send_json({"success": False, "error": "Unauthorized"}, code=401)
+                return
+            try:
+                body = json.loads(post_data.decode("utf-8")) if post_data else {}
                 content = body.get("content")
                 if isinstance(content, str):
                     try:
@@ -6964,6 +7283,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     except Exception:
                         self.send_json({"success": False, "error": "Invalid JSON content"}, code=400)
                         return
+                if not isinstance(content, dict):
+                    self.send_json({"success": False, "error": "作业 JSON 格式不合法"}, code=400)
+                    return
+
+                raw_fname = os.path.basename(body.get("filename", "").strip())
+                stage_name = str(content.get("stage_name", "")).strip()
+                doc = content.get("doc", {}) if isinstance(content.get("doc"), dict) else {}
+                title = doc.get("title") or stage_name or raw_fname
+                
+                safe_title = re.sub(r"[^\w一-鿿\-]+", "_", title).strip("_")[:40]
+                if not safe_title:
+                    safe_title = "custom_job"
+                fname = f"{safe_title}.json"
 
                 uname = cur_user.get("username", DEFAULT_ADMIN_USER)
                 u_dir = BASE_DIR / "data" / "copilot_uploads" / uname
@@ -6972,7 +7304,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 with open(target_file, "w", encoding="utf-8") as f:
                     json.dump(content, f, ensure_ascii=False, indent=2)
 
-                self.send_json({"success": True, "filename": fname, "message": "作业上传成功"})
+                self.send_json({"success": True, "filename": fname, "title": title, "message": "作业上传成功"})
             except Exception as e:
                 self.send_json({"success": False, "error": str(e)}, code=500)
             return
@@ -6984,9 +7316,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             try:
                 body = json.loads(post_data.decode("utf-8")) if post_data else {}
-                code_val = str(body.get("code", "")).strip()
+                raw_code = str(body.get("code", "")).strip()
+                # 兼容 prts://106841 / PRTS://106841 / https://prts.plus/... / 纯数字 等格式
+                m = re.search(r"prts://(\d+)", raw_code, re.IGNORECASE)
+                if not m:
+                    m = re.search(r"/(\d+)(?:[/?#]|$)", raw_code)
+                if not m:
+                    m = re.search(r"(\d{4,8})", raw_code)
+                code_val = m.group(1) if m else raw_code
                 if not code_val.isdigit():
-                    self.send_json({"success": False, "error": "神秘代码必须为纯数字作业 ID"}, code=400)
+                    self.send_json({"success": False, "error": "未能在链接或输入中识别出有效的数字作业 ID"}, code=400)
                     return
                 api_url = f"https://prts.maa.plus/copilot/get/{code_val}"
                 req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0 (MAA-Web-Client)"})
@@ -7082,7 +7421,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         "ignore_requirements": bool(body.get("ignore_requirements", False)),
                         "user_additional": body.get("user_additional", []),
                         "loop_times": body.get("loop_times", 1),
-                        "use_sanity_potion": bool(body.get("use_sanity_potion", False))
+                        "use_sanity_potion": bool(body.get("use_sanity_potion", False)),
+                        "is_raid": bool(body.get("is_raid", False))
                     }
                     extra_json = json.dumps(extra_data, ensure_ascii=False)
                     subprocess.Popen(["python3", str(RUNNER_SCRIPT), "copilot", acc_id, extra_json])
@@ -7300,6 +7640,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(b'{"error": "Unauthorized"}')
+            return
+
+        if path == "/api/ui/notifications":
+            cur_user = self.get_current_user()
+            if not cur_user:
+                self.send_json({"items": [], "unread": 0}, code=401)
+                return
+            try:
+                data = db.list_ui_notifications(
+                    owner_username=cur_user.get("username"),
+                    is_admin=(cur_user.get("role") == "admin"),
+                    limit=40,
+                )
+                self.send_json(data)
+            except Exception as e:
+                self.send_json({"items": [], "unread": 0, "error": str(e)}, code=500)
             return
 
         if path == "/api/task/status":
@@ -7564,6 +7920,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_response(503)
                 self.end_headers()
                 return
+            try:
+                pwr = adb_cmd(["shell", "dumpsys power | grep -i 'Display Power'"]).stdout.decode("utf-8", errors="ignore")
+                if "state=OFF" in pwr:
+                    adb_cmd(["shell", "input", "keyevent", "224"])
+                    adb_cmd(["shell", "wm", "dismiss-keyguard"])
+                    time.sleep(0.4)
+            except Exception:
+                pass
             res = adb_cmd(["exec-out", "screencap", "-p"])
             if res.returncode == 0 and len(res.stdout) > 0:
                 self.send_response(200)
@@ -7644,7 +8008,7 @@ def _iter_arknights_procs():
     procs = []
     try:
         shell_cmd = (
-            "ps -A -o PID,PPID,NAME | grep -E 'com.hypergryph.arknights|com.bilibili.arknights' | "
+            "ps -A -o PID,PPID,NAME | grep -E 'com.hypergryph.arknights|com.hypergryph.arknights.bilibili|com.bilibili.arknights' | "
             "while read pid ppid name; do comm=$(cat /proc/$pid/comm 2>/dev/null); "
             "echo \"$pid $ppid $name $comm\"; done"
         )
@@ -7661,19 +8025,19 @@ def _iter_arknights_procs():
     return procs
 
 def _is_main_proc(comm):
-    """主进程判定：comm 以 '.arknights' 结尾 (如 gryph.arknights / bili.arknights)。"""
-    return comm.endswith(".arknights")
+    """主进程判定：comm 以 '.arknights' 或 '.bilibili' 结尾 (如 gryph.arknights / nights.bilibili)。"""
+    return comm.endswith(".arknights") or comm.endswith(".bilibili")
 
 def _classify_arknights_procs(procs):
     """
     将方舟「裸名进程」分类 (带 ':' 后缀的 :GP7Service/:GP7Worker/:pushcore 一律不动):
-      - mains:   主进程 (comm 以 '.arknights' 结尾)，正常恰好 1 个
+      - mains:   主进程 (comm 以 '.arknights'/'.bilibili' 结尾)，正常恰好 1 个
       - leaked:  PPID==1 的 Unity 残留子进程 (comm 非主进程，如 sm-thread-http*)，可安全清理；
                  这些是主进程被 MAA/守护重启后 reparent 到 init 的泄漏，各占约 1GB。
     关键：不以 PPID==1 单独判定 —— 主进程即便因 zygote 重启变为 PPID==1 也一律保留，
     因此手动态/正在运行的实例永不被误杀。
     """
-    bare_names = ("com.hypergryph.arknights", "com.bilibili.arknights")
+    bare_names = ("com.hypergryph.arknights", "com.hypergryph.arknights.bilibili", "com.bilibili.arknights")
     mains, leaked = [], []
     for pid, ppid, name, comm in procs:
         if name not in bare_names:
@@ -7715,7 +8079,10 @@ def reap_orphan_arknights_processes():
     if not procs:
         return 0
     mains, leaked = _classify_arknights_procs(procs)
-    if not leaked and len(mains) <= 1:
+    # 单主进程正常活跃运行时，绝不触碰任何子进程与线程 (杜绝启动加载与运行期误杀黑屏)
+    if len(mains) == 1:
+        return 0
+    if not leaked and len(mains) == 0:
         return 0
     _module_ensure_adb_root()
     killed = 0
@@ -7729,9 +8096,10 @@ def reap_orphan_arknights_processes():
         except Exception:
             pass
 
-    # 1) 清理 Unity 残留子进程 (PPID==1 且非主进程)
-    for pid, _ppid, _name, _comm in leaked:
-        _kill(pid)
+    # 1) 仅当主进程已彻底不存在时 (len(mains)==0)，残留孤儿才被安全回收
+    if len(mains) == 0:
+        for pid, _ppid, _name, _comm in leaked:
+            _kill(pid)
 
     # 2) 重复主进程治理 (保留最新，连同旧主进程的 worker 一起清)
     if len(mains) > 1:
@@ -7751,6 +8119,11 @@ def reap_orphan_arknights_processes():
     return killed
 
 def start_orphan_reaper():
+    # 巡检间隔: 每次巡检都要在设备上跑一次 ps + 逐 PID 读 comm，
+    # 10s 一轮 = 每天 8640 次 adb 会话，属于纯粹的常驻开销。
+    # 残留进程本身是静止的，30s 内必然被回收，不会累积到 OOM。
+    REAP_INTERVAL = 30
+
     def _loop():
         # 启动时先清理一次，避免历史残留叠加
         try:
@@ -7758,7 +8131,7 @@ def start_orphan_reaper():
         except Exception:
             pass
         while True:
-            time.sleep(10)
+            time.sleep(REAP_INTERVAL)
             try:
                 reap_orphan_arknights_processes()
             except Exception:

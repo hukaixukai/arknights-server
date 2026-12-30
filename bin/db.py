@@ -115,6 +115,19 @@ def init_db():
             updated_at TEXT
         );
         """)
+        # 7. 右上角托管失败通知 (仅失败时写入，成功不打扰)
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS ui_notifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id TEXT,
+            account_name TEXT,
+            owner_username TEXT,
+            title TEXT NOT NULL,
+            detail TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            acknowledged INTEGER DEFAULT 0
+        );
+        """)
         conn.commit()
 
     # 尝试平滑无损迁移已有 JSON 数据与初始化 MAA 默认配置
@@ -363,14 +376,33 @@ def save_account(acc: dict):
     if not get_maa_config(acc_id):
         try:
             import maa_config_adapter
-            def_cfg = maa_config_adapter.get_default_maa_config(acc.get("account_name", ""))
+            def_cfg = maa_config_adapter.get_default_maa_config(acc.get("account_name", ""), platform=acc.get("platform", "Official"))
             save_maa_config(acc_id, acc.get("owner_username", DEFAULT_ADMIN_USER), def_cfg)
         except Exception as e:
             print(f"[DB] 初始化 MAA 默认配置跳过: {e}")
+    else:
+        # 同步更新已有配置中 StartUpTask.ClientType 与账号 platform 保持严格一致
+        target_platform = acc.get("platform")
+        if target_platform:
+            try:
+                cfg_row = get_maa_config(acc_id)
+                if cfg_row and isinstance(cfg_row.get("config"), dict):
+                    c_dict = cfg_row["config"]
+                    t_q = c_dict.get("TaskQueue", [])
+                    changed = False
+                    for t in t_q:
+                        if isinstance(t, dict) and t.get("$type") == "StartUpTask":
+                            if t.get("ClientType") != target_platform:
+                                t["ClientType"] = target_platform
+                                changed = True
+                    if changed:
+                        save_maa_config(acc_id, acc.get("owner_username", DEFAULT_ADMIN_USER), c_dict, config_name=cfg_row.get("config_name", "Default"))
+            except Exception as e:
+                print(f"[DB] 同步 maa_config ClientType 失败: {e}")
     if not get_maa_timers(acc_id):
         try:
             import maa_config_adapter
-            def_timers = maa_config_adapter.get_default_maa_timers()
+            def_timers = maa_config_adapter.get_safe_default_maa_timers(exclude_acc_id=acc_id)
             save_maa_timers(acc_id, acc.get("owner_username", DEFAULT_ADMIN_USER), def_timers, window_minutes=40)
         except Exception as e:
             print(f"[DB] 初始化 MAA 默认定时跳过: {e}")
@@ -566,11 +598,12 @@ def ensure_maa_defaults_for_all_accounts():
         owner = acc.get("owner_username") or DEFAULT_ADMIN_USER
 
         existing_cfg = get_maa_config(acc_id)
+        acc_plat = acc.get("platform", "Official")
         if not existing_cfg:
-            def_cfg = maa_config_adapter.get_default_maa_config(acc.get("account_name", ""))
+            def_cfg = maa_config_adapter.get_default_maa_config(acc.get("account_name", ""), platform=acc_plat)
             save_maa_config(acc_id, owner, def_cfg, config_name="Default")
         else:
-            migrated = maa_config_adapter.migrate_legacy_config(existing_cfg.get("config", {}), acc.get("account_name", ""))
+            migrated = maa_config_adapter.migrate_legacy_config(existing_cfg.get("config", {}), acc.get("account_name", ""), platform=acc_plat)
             if migrated != existing_cfg.get("config"):
                 save_maa_config(acc_id, owner, migrated, config_name=existing_cfg.get("config_name", "Default"))
 
@@ -595,6 +628,71 @@ def ensure_maa_defaults_for_all_accounts():
                 if new_list:
                     def_timers["List"] = new_list
             save_maa_timers(acc_id, owner, def_timers, window_minutes=40)
+
+
+def add_ui_notification(account_id, account_name, owner_username, title, detail):
+    """记录一条托管失败通知（右上角铃铛展示，成功托管不调用）。"""
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT INTO ui_notifications (account_id, account_name, owner_username, title, detail, created_at, acknowledged) "
+            "VALUES (?, ?, ?, ?, ?, ?, 0)",
+            (
+                account_id or "",
+                account_name or "",
+                owner_username or DEFAULT_ADMIN_USER,
+                title or "托管异常",
+                detail or "",
+                datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            ),
+        )
+        conn.commit()
+
+
+def list_ui_notifications(owner_username=None, is_admin=False, limit=40, unread_only=False):
+    """按用户权限列出右上角通知与未读数。"""
+    where = []
+    params = []
+    if not is_admin and owner_username:
+        where.append("owner_username = ?")
+        params.append(owner_username)
+    if unread_only:
+        where.append("acknowledged = 0")
+    cond = (" WHERE " + " AND ".join(where)) if where else ""
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM ui_notifications" + cond + " ORDER BY id DESC LIMIT ?",
+            params + [int(limit)],
+        ).fetchall()
+        uwhere = (" WHERE " + " AND ".join(where[:1])) if where[:1] else ""
+        uparams = params[:1] if where[:1] else []
+        unread = conn.execute(
+            "SELECT COUNT(*) FROM ui_notifications" + uwhere + " AND acknowledged = 0"
+            if uwhere else "SELECT COUNT(*) FROM ui_notifications WHERE acknowledged = 0",
+            uparams,
+        ).fetchone()[0]
+    items = []
+    for r in rows:
+        d = dict(r)
+        d["acknowledged"] = bool(d.get("acknowledged"))
+        items.append(d)
+    return {"items": items, "unread": int(unread)}
+
+
+def acknowledge_ui_notifications(owner_username=None, is_admin=False, ids=None):
+    """将指定通知（或全部）标记为已读。"""
+    with get_connection() as conn:
+        where = []
+        params = []
+        if not is_admin and owner_username:
+            where.append("owner_username = ?")
+            params.append(owner_username)
+        if ids:
+            placeholders = ",".join("?" for _ in ids)
+            where.append("id IN (" + placeholders + ")")
+            params = list(ids) + params
+        cond = (" WHERE " + " AND ".join(where)) if where else ""
+        conn.execute("UPDATE ui_notifications SET acknowledged = 1" + cond, params)
+        conn.commit()
 
 # 自动确保数据库表与默认记录就绪
 init_db()

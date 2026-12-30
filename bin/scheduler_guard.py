@@ -280,15 +280,27 @@ def sync_all_system_crontabs():
 
     # 冲突检测：同一时刻被多账号同时占用时，打日志告警，并按 account id 升序稳定选一（不再静默覆盖）。
     time_to_acc_map = {}
+    conflict_records = []
     for t in sorted(time_to_entries.keys(), key=parse_time_to_minutes):
         entries = time_to_entries[t]
         if len(entries) > 1:
             names = ", ".join(f"{e['name']}({e['id']})" for e in entries)
             chosen_name = sorted(entries, key=lambda e: e["id"])[0]["name"]
-            print(f"[!] 调度冲突：时刻 {t} 被多个账号同时占用 -> {names}；"
-                  f"已保留 [{chosen_name}]，其余账号的该时段将被跳过。请调整各自班次以避免重叠。", flush=True)
+            msg = f"时刻 {t} 被多个账号同时占用 -> {names}；已保留 [{chosen_name}]，其余账号的该时段将被跳过。请错开各自班次！"
+            print(f"[!] 调度冲突：{msg}", flush=True)
+            conflict_records.append({
+                "time": t,
+                "entries": entries,
+                "chosen": chosen_name,
+                "message": msg
+            })
         chosen = sorted(entries, key=lambda e: e["id"])[0]
         time_to_acc_map[t] = chosen["id"]
+
+    try:
+        db.set_system_setting("last_schedule_conflicts", json.dumps(conflict_records, ensure_ascii=False) if conflict_records else "")
+    except Exception:
+        pass
 
     sorted_times = sorted(list(time_to_acc_map.keys()), key=lambda x: parse_time_to_minutes(x))
     

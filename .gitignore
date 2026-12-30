@@ -48,3 +48,8 @@ logs/
 Thumbs.db
 .vscode/
 .idea/
+
+# Runtime & production-only directories (never commit)
+backups/
+data/
+maa/

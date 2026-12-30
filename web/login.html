@@ -1,0 +1,525 @@
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>明日方舟多账号托管 · 用户鉴权中心</title>
+    <style>
+        /* 1. 默认夜间: Claude 暖石炭官方风格 */
+        :root {
+            --claude-bg: #181816;
+            --claude-surface: #22221f;
+            --claude-surface-hover: #2a2a26;
+            --claude-surface-inset: #1b1b18;
+            --claude-border: rgba(255, 255, 255, 0.08);
+            --claude-border-hover: rgba(255, 255, 255, 0.16);
+            --claude-border-subtle: rgba(255, 255, 255, 0.05);
+            --claude-clay: #d97745;
+            --claude-clay-hover: #e08253;
+            --claude-text-main: #ede8df;
+            --claude-text-muted: #a8a29a;
+            --claude-text-dim: #736e65;
+            --claude-danger: #c94a44;
+            --shadow-card: 0 1px 3px rgba(0,0,0,0.2), 0 8px 32px rgba(0,0,0,0.4);
+
+            --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+            --font-serif: "Tiempos Headline", "Copernicus", "Charter", "Georgia", "Songti SC", serif;
+            --font-mono: ui-monospace, "SF Mono", "Fira Code", monospace;
+
+            --radius-md: 10px;
+            --radius-lg: 16px;
+            --radius-pill: 9999px;
+        }
+
+        /* 2. 白天模式: Google 现代白蓝设计 */
+        :root[data-theme="light"], html[data-theme="light"], [data-theme="light"] {
+            --claude-bg: #f8fafd !important;
+            --claude-surface: #ffffff !important;
+            --claude-surface-hover: #f1f3f4 !important;
+            --claude-surface-inset: #f1f3f4 !important;
+            --claude-border: #dadce0 !important;
+            --claude-border-hover: #bdc1c6 !important;
+            --claude-border-subtle: #e8eaed !important;
+            --claude-clay: #1a73e8 !important;
+            --claude-clay-hover: #1557b0 !important;
+            --claude-text-main: #202124 !important;
+            --claude-text-muted: #5f6368 !important;
+            --claude-text-dim: #80868b !important;
+            --claude-danger: #d93025 !important;
+            --shadow-card: 0 1px 3px rgba(60,64,67,0.3), 0 4px 16px rgba(60,64,67,0.15) !important;
+        }
+
+        html, body {
+            transition: background-color 0.25s ease, color 0.25s ease;
+        }
+
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        
+        body {
+            background-color: var(--claude-bg);
+            color: var(--claude-text-main);
+            font-family: var(--font-sans);
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            padding: 20px 16px;
+            -webkit-font-smoothing: antialiased;
+            -moz-osx-font-smoothing: grayscale;
+            letter-spacing: -0.012em;
+        }
+
+        .auth-container {
+            width: 100%;
+            max-width: 410px;
+            background: var(--claude-surface);
+            border: 1px solid var(--claude-border);
+            border-radius: var(--radius-lg);
+            padding: 32px 28px;
+            box-shadow: var(--shadow-card);
+            text-align: center;
+            animation: fadeIn 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+
+        @keyframes fadeIn {
+            from { opacity: 0; transform: translateY(8px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+
+        .brand-header {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 10px;
+            margin-bottom: 8px;
+        }
+
+        .brand-dot {
+            width: 10px;
+            height: 10px;
+            background: var(--claude-clay);
+            border-radius: 50%;
+            box-shadow: 0 0 12px rgba(217, 119, 69, 0.7);
+        }
+        [data-theme="light"] .brand-dot {
+            box-shadow: 0 0 12px rgba(26, 115, 232, 0.7) !important;
+        }
+
+        h1 {
+            font-family: var(--font-serif);
+            font-size: 21px;
+            font-weight: 500;
+            color: var(--claude-text-main);
+            letter-spacing: -0.02em;
+        }
+        [data-theme="light"] h1 {
+            font-family: var(--font-sans) !important;
+            font-weight: 600 !important;
+        }
+
+        .subtitle {
+            font-size: 13px;
+            color: var(--claude-text-muted);
+            margin-bottom: 22px;
+            line-height: 1.5;
+        }
+
+        .toggle-capsule {
+            display: flex;
+            background: var(--claude-surface-inset);
+            border: 1px solid var(--claude-border-subtle);
+            border-radius: var(--radius-pill);
+            padding: 3px;
+            margin-bottom: 20px;
+        }
+
+        .toggle-btn {
+            flex: 1;
+            padding: 7px 12px;
+            border-radius: var(--radius-pill);
+            border: none;
+            background: transparent;
+            color: var(--claude-text-muted);
+            font-size: 13px;
+            font-weight: 500;
+            cursor: pointer;
+            transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+
+        .toggle-btn.active {
+            background: var(--claude-surface);
+            color: var(--claude-clay);
+            font-weight: 600;
+            box-shadow: 0 1px 4px rgba(0,0,0,0.2);
+        }
+        [data-theme="light"] .toggle-btn.active {
+            background: #c2e7ff !important;
+            color: #001d35 !important;
+        }
+
+        .form-input {
+            width: 100%;
+            background: var(--claude-surface-inset);
+            border: 1px solid var(--claude-border);
+            color: var(--claude-text-main);
+            padding: 10px 14px;
+            border-radius: var(--radius-md);
+            font-size: 14px;
+            outline: none;
+            margin-bottom: 12px;
+            transition: border-color 0.2s;
+        }
+        .form-input:focus { border-color: var(--claude-clay); }
+
+        .btn-action {
+            background: var(--claude-surface);
+            border: 1px solid var(--claude-border);
+            color: var(--claude-text-main);
+            padding: 5px 12px;
+            border-radius: var(--radius-pill);
+            font-size: 12px;
+            font-weight: 500;
+            cursor: pointer;
+            white-space: nowrap;
+            transition: all 0.2s;
+        }
+        .btn-action:hover {
+            border-color: var(--claude-clay);
+            color: var(--claude-clay);
+        }
+
+        .btn-primary {
+            width: 100%;
+            background: var(--claude-clay);
+            border: 1px solid var(--claude-clay);
+            color: #fff;
+            padding: 11px 18px;
+            border-radius: var(--radius-md);
+            font-size: 14px;
+            font-weight: 600;
+            cursor: pointer;
+            margin-top: 6px;
+            transition: background 0.2s;
+        }
+        .btn-primary:hover { background: var(--claude-clay-hover); }
+
+        .tip-msg {
+            font-size: 12px;
+            color: var(--claude-danger);
+            margin-top: 12px;
+            display: none;
+            padding: 8px 10px;
+            background: rgba(201, 74, 68, 0.1);
+            border-radius: var(--radius-md);
+            border: 1px solid rgba(201, 74, 68, 0.25);
+        }
+
+        .footer-note {
+            margin-top: 24px;
+            font-size: 11px;
+            color: var(--claude-text-dim);
+            text-align: center;
+        }
+
+        @media (max-width: 480px) {
+            .auth-container {
+                padding: 24px 20px;
+            }
+            .form-input {
+                font-size: 16px;
+            }
+        }
+    
+        /* 管理员面板与时间轴样式 */
+        .admin-table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 12px;
+            text-align: left;
+        }
+        .admin-table th {
+            background: var(--claude-surface-inset);
+            color: var(--claude-text-muted);
+            padding: 10px 12px;
+            border-bottom: 1px solid var(--claude-border);
+            font-weight: 600;
+        }
+        .admin-table td {
+            padding: 12px;
+            border-bottom: 1px solid var(--claude-border-subtle);
+            color: var(--claude-text-main);
+            vertical-align: middle;
+        }
+        .admin-table tr:hover {
+            background: rgba(255, 255, 255, 0.02);
+        }
+        [data-theme="light"] .admin-table tr:hover {
+            background: rgba(0, 0, 0, 0.02);
+        }
+        .slot-pill {
+            display: inline-flex;
+            align-items: center;
+            padding: 3px 8px;
+            border-radius: var(--radius-pill);
+            font-size: 11px;
+            font-family: var(--font-mono);
+            background: rgba(217, 119, 69, 0.15);
+            color: var(--claude-clay);
+            border: 1px solid rgba(217, 119, 69, 0.3);
+            margin: 2px;
+        }
+        [data-theme="light"] .slot-pill {
+            background: rgba(26, 115, 232, 0.12);
+            color: #1a73e8;
+            border-color: rgba(26, 115, 232, 0.3);
+        }
+
+    </style>
+</head>
+<body>
+    <div class="auth-container">
+        <div style="display: flex; justify-content: flex-end; margin-bottom: 6px;"><button type="button" class="btn-action" style="padding: 3px 9px; font-size: 11px; border-radius: var(--radius-pill); cursor: pointer;" onclick="toggleTheme()" id="loginThemeBtn">☀️ 白天</button></div>
+        <div class="brand-header">
+            <span class="brand-dot"></span>
+            <h1>明日方舟多账号托管</h1>
+        </div>
+        <p class="subtitle">请验证用户访问权限</p>
+
+        <div class="toggle-capsule">
+            <button type="button" id="tabBtnLogin" class="toggle-btn active" onclick="switchMode('login')">用户登录</button>
+            <button type="button" id="tabBtnRegister" class="toggle-btn" onclick="switchMode('register')">新用户注册</button>
+        </div>
+
+        <!-- 登录容器 (彻底免除 form 原生 GET 刷新) -->
+        <div id="formLogin">
+            <input type="text" id="loginUser" class="form-input" placeholder="请输入用户名" autocomplete="username" autofocus style="text-align: center;" />
+            <input type="password" id="loginPwd" class="form-input" placeholder="访问密码" autocomplete="current-password" autofocus style="text-align: center;" onkeydown="if(event.key==='Enter') submitLogin();" />
+            <div style="display: flex; justify-content: space-between; align-items: center; margin: 6px 4px 12px 4px; font-size: 12px; color: var(--claude-text-muted);">
+                <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
+                    <input type="checkbox" id="rememberMe" checked style="accent-color: var(--claude-clay);" />
+                    记住账号与密码
+                </label>
+                <span style="font-size: 11px; color: var(--claude-text-dim);">支持系统密码钥匙串</span>
+            </div>
+            <button type="button" class="btn-primary" id="btnSubmitLogin" onclick="submitLogin()">确认登录</button>
+            <div id="loginTip" class="tip-msg"></div>
+        </div>
+
+        <!-- 注册表单 -->
+        <form id="formRegister" onsubmit="event.preventDefault(); submitRegister();" style="display: none;">
+            <input type="text" id="regUser" class="form-input" placeholder="新用户名" autocomplete="username" style="text-align: center;" />
+            <input type="password" id="regPwd" class="form-input" placeholder="设置访问密码" autocomplete="new-password" style="text-align: center;" />
+            <input type="password" id="regInvite" class="form-input" placeholder="专属注册邀请码" style="text-align: center; border-color: var(--claude-clay);" />
+            <button type="submit" class="btn-primary" id="btnSubmitRegister">提交注册申请</button>
+            <div id="regTip" class="tip-msg"></div>
+        </form>
+
+        <div class="footer-note">
+            明日方舟多账号自动化托管系统
+        </div>
+    </div>
+
+    <script>
+        function initTheme() {
+            const saved = localStorage.getItem('ark_theme') || 'dark';
+            document.documentElement.setAttribute('data-theme', saved);
+            updateThemeBtns(saved);
+        }
+        function toggleTheme() {
+            const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+            const next = (cur === 'dark') ? 'light' : 'dark';
+            document.documentElement.setAttribute('data-theme', next);
+            localStorage.setItem('ark_theme', next);
+            updateThemeBtns(next);
+        }
+        function updateThemeBtns(t) {
+            const lBtn = document.getElementById('loginThemeBtn');
+            const label = (t === 'dark') ? '☀️ 白天' : '🌙 夜间';
+            if (lBtn) lBtn.innerText = label;
+        }
+        initTheme();
+
+        function switchMode(m) {
+            const btnL = document.getElementById('tabBtnLogin');
+            const btnR = document.getElementById('tabBtnRegister');
+            const formL = document.getElementById('formLogin');
+            const formR = document.getElementById('formRegister');
+            const tipL = document.getElementById('loginTip');
+            const tipR = document.getElementById('regTip');
+            if (tipL) tipL.style.display = 'none';
+            if (tipR) tipR.style.display = 'none';
+
+            if (m === 'register') {
+                btnL.classList.remove('active');
+                btnR.classList.add('active');
+                formL.style.display = 'none';
+                formR.style.display = 'block';
+                const el = document.getElementById('regUser');
+                if (el) el.focus();
+            } else {
+                btnR.classList.remove('active');
+                btnL.classList.add('active');
+                formR.style.display = 'none';
+                formL.style.display = 'block';
+                const el = document.getElementById('loginUser');
+                if (el) el.focus();
+            }
+        }
+
+        function loadSavedCredentials() {
+            try {
+                const u = localStorage.getItem('ark_saved_username') || '';
+                const p = localStorage.getItem('ark_saved_password') || '';
+                const rem = localStorage.getItem('ark_remember_me') !== 'false';
+                const elRem = document.getElementById('rememberMe');
+                if (elRem) elRem.checked = rem;
+                const elU = document.getElementById('loginUser');
+                const elP = document.getElementById('loginPwd');
+                if (elU) elU.value = u;
+                if (rem && p && elP) elP.value = p;
+            } catch (e) {}
+        }
+        window.addEventListener('DOMContentLoaded', loadSavedCredentials);
+
+        function submitLogin() {
+            const uInput = document.getElementById('loginUser');
+            const pInput = document.getElementById('loginPwd');
+            const tip = document.getElementById('loginTip');
+            const btn = document.getElementById('btnSubmitLogin');
+
+            const u = uInput ? uInput.value.trim() : '';
+            const p = pInput ? pInput.value.trim() : '';
+
+            if (!u) {
+                if (tip) {
+                    tip.style.display = 'block';
+                    tip.innerText = '请输入用户名';
+                }
+                if (uInput) uInput.focus();
+                return;
+            }
+
+            if (!p) {
+                if (tip) {
+                    tip.style.display = 'block';
+                    tip.innerText = '请输入访问密码';
+                }
+                if (pInput) pInput.focus();
+                return;
+            }
+
+            if (btn) {
+                btn.disabled = true;
+                btn.innerText = '正在验证...';
+            }
+            if (tip) tip.style.display = 'none';
+
+            fetch('/api/login', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({username: u, password: p})
+            }).then(r => r.json()).then(data => {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerText = '确认登录';
+                }
+                if (data.success) {
+                    try {
+                        const remEl = document.getElementById('rememberMe');
+                        const rem = remEl ? remEl.checked : true;
+                        if (rem) {
+                            localStorage.setItem('ark_saved_username', u);
+                            localStorage.setItem('ark_saved_password', p);
+                            localStorage.setItem('ark_remember_me', 'true');
+                        } else {
+                            localStorage.removeItem('ark_saved_username');
+                            localStorage.removeItem('ark_saved_password');
+                            localStorage.setItem('ark_remember_me', 'false');
+                        }
+                        if (data.token) {
+                            localStorage.setItem('ark_session_token', data.token);
+                        }
+                    } catch (e) {}
+
+                    const targetUrl = '/?token=' + encodeURIComponent(data.token || '') + '&t=' + Date.now();
+                    window.location.replace(targetUrl);
+                } else {
+                    if (tip) {
+                        tip.style.display = 'block';
+                        tip.innerText = data.error || '用户名或密码错误';
+                    }
+                }
+            }).catch(e => {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerText = '确认登录';
+                }
+                if (tip) {
+                    tip.style.display = 'block';
+                    tip.innerText = '网络异常: ' + e;
+                }
+            });
+        }
+
+        function submitRegister() {
+            const uInput = document.getElementById('regUser');
+            const pInput = document.getElementById('regPwd');
+            const invInput = document.getElementById('regInvite');
+            const tip = document.getElementById('regTip');
+            const btn = document.getElementById('btnSubmitRegister');
+
+            const u = uInput ? uInput.value.trim() : '';
+            const p = pInput ? pInput.value.trim() : '';
+            const invite = invInput ? invInput.value.trim() : '';
+
+            if (!u || !p || !invite) {
+                if (tip) {
+                    tip.style.display = 'block';
+                    tip.innerText = '请完整填写用户名、密码与安全邀请码';
+                }
+                return;
+            }
+
+            if (btn) {
+                btn.disabled = true;
+                btn.innerText = '正在提交...';
+            }
+            if (tip) tip.style.display = 'none';
+
+            fetch('/api/register', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({username: u, password: p, invite_code: invite})
+            }).then(r => r.json()).then(data => {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerText = '提交注册申请';
+                }
+                if (data.success) {
+                    alert('注册成功！已自动完成鉴权，正在进入控制台...');
+                    if (data.token) {
+                        localStorage.setItem('ark_session_token', data.token);
+                    }
+                    window.location.replace('/?token=' + encodeURIComponent(data.token || '') + '&t=' + Date.now());
+                } else {
+                    if (tip) {
+                        tip.style.display = 'block';
+                        tip.innerText = data.error || '注册失败';
+                    }
+                }
+            }).catch(e => {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerText = '提交注册申请';
+                }
+                if (tip) {
+                    tip.style.display = 'block';
+                    tip.innerText = '请求异常: ' + e;
+                }
+            });
+        }
+
+// 自动回登监听器已彻底销毁
+    </script>
+</body>
+</html>

@@ -48,17 +48,23 @@ def send_wxpusher(content, summary="明日方舟托管通知", uids=None, topic_
         if not token:
             return False, "未配置 WxPusher Token（请在账号通知配置中填写，或设置 config/secrets.json / 环境变量 WXPUSHER_APP_TOKEN）"
 
-        # 1. 如果是 SPT_ (Simple Push Token)，直接走简易推送通道
+        # 1. 如果是 SPT_ (Simple Push Token)，走极简推送 simple-push 接口
+        # 注意：接口是 POST /api/send/message/simple-push，SPT 放在 body 的 spt 字段
         if token.startswith("SPT_"):
-            query = {
-                "title": summary[:50],
+            spt_payload = {
                 "content": content,
+                "summary": summary[:100],
+                "contentType": 3,  # Markdown，与 AT_ 渠道保持一致
+                "spt": token,
             }
             link = url or CONSOLE_URL
             if link:
-                query["url"] = link
-            spt_url = f"https://wxpusher.zjiecode.com/api/send/message/spt/{token}?{urllib.parse.urlencode(query)}"
-            req = urllib.request.Request(spt_url)
+                spt_payload["url"] = link
+            req = urllib.request.Request(
+                "https://wxpusher.zjiecode.com/api/send/message/simple-push",
+                data=json.dumps(spt_payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"}
+            )
             with urllib.request.urlopen(req, timeout=10) as resp:
                 res_data = json.loads(resp.read().decode("utf-8"))
                 if res_data.get("code") == 1000:

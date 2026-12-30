@@ -1,6 +1,23 @@
 #!/bin/bash
 
-if [ -d "/app/bin" ]; then BASE_DIR="/app"; else BASE_DIR="${ARK_BASE_DIR:-/srv/docker/containers/arknights}"; fi
+# 若在宿主机执行（非容器内部且存在 docker 运行时），并且 ark_web_touch 容器处于运行中，
+# 则将流水线指令无缝转发进入容器执行（容器内部拥有完整的 Python 环境与 asst 依赖）
+if [ ! -d "/app/bin" ] && command -v docker >/dev/null 2>&1; then
+    if docker ps --format '{{.Names}}' | grep -q '^ark_web_touch$'; then
+        exec docker exec -i ark_web_touch /app/bin/ark_service_ctl.sh "$@"
+    fi
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -d "/app/bin" ]; then
+    BASE_DIR="${ARK_BASE_DIR:-/app}"
+elif [ -d "$SCRIPT_DIR/../bin" ]; then
+    BASE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+elif [ -d "/vol1/docker/containers/arknights" ]; then
+    BASE_DIR="${ARK_BASE_DIR:-/vol1/docker/containers/arknights}"
+else
+    BASE_DIR="${ARK_BASE_DIR:-/vol1/docker/containers/arknights}"
+fi
 MAA_DIR="$BASE_DIR/maa"
 BIN_DIR="$BASE_DIR/bin"
 ADB="$(which adb 2>/dev/null || echo /usr/bin/adb)"
@@ -30,7 +47,6 @@ start_emu() {
     local count=0
     local adbd_restarted=false
     while [ $count -lt $max_retry ]; do
-        "$ADB" disconnect 127.0.0.1:5555 >/dev/null 2>&1 || true
         "$ADB" connect 127.0.0.1:5555 >/dev/null 2>&1 || true
         local dev_state=""
         dev_state=$("$ADB" -s 127.0.0.1:5555 get-state 2>/dev/null | tr -d '\r\n')
@@ -40,7 +56,6 @@ start_emu() {
             docker exec redroid_arknights sh -c "setprop service.adb.tcp.port 5555; stop adbd; start adbd" >/dev/null 2>&1 || true
             adbd_restarted=true
             sleep 4
-            "$ADB" disconnect 127.0.0.1:5555 >/dev/null 2>&1 || true
             "$ADB" connect 127.0.0.1:5555 >/dev/null 2>&1 || true
         fi
         local boot_status=""
@@ -54,7 +69,7 @@ start_emu() {
             # 强制校准时区为北京时间 (redroid 默认 GMT，会导致游戏内时间错位 8 小时)
             "$ADB" -s 127.0.0.1:5555 shell "setprop persist.sys.timezone Asia/Shanghai" >/dev/null 2>&1 || true
             "$ADB" -s 127.0.0.1:5555 shell "setprop ro.boot.timezone Asia/Shanghai" >/dev/null 2>&1 || true
-            # 时钟与核心服务预热防抖 (避免 ARM 转译层在证书与时区未就绪时发生 SIGSEGV 段错误)
+            # 时钟与核心服务预热防抖
             echo "[+] 正在进行时区与核心服务预热防抖 (等待 5s 确保完全就绪)..."
             "$ADB" -s 127.0.0.1:5555 shell "date '+%Y-%m-%d %H:%M:%S %Z'" >/dev/null 2>&1 || true
             sleep 5
@@ -65,12 +80,14 @@ start_emu() {
     done
 }
 
-# 停止模拟器以释放 CPU/内存 (不影响 Workbench Web 服务状态)
+# 停止模拟器: 仅强制退出游戏并休眠模拟器 (保持 Docker 容器常驻以防核显驱动和系统崩溃)
 stop_emu() {
-    echo "[*] 正在关闭安卓模拟器以释放 CPU/内存..."
-    docker compose -p arknights -f "$COMPOSE_FILE" stop redroid
-    "$ADB" disconnect 127.0.0.1:5555 >/dev/null 2>&1 || true
-    echo "[✔] 容器已停止，硬件资源完全释放。"
+    echo "[*] 正在退出游戏并休眠安卓模拟器 (保持容器常驻保护硬件)..."
+    "$ADB" -s 127.0.0.1:5555 shell am force-stop com.hypergryph.arknights >/dev/null 2>&1 || true
+    "$ADB" -s 127.0.0.1:5555 shell am force-stop com.hypergryph.arknights.bilibili >/dev/null 2>&1 || true
+    "$ADB" -s 127.0.0.1:5555 shell am force-stop com.bilibili.arknights >/dev/null 2>&1 || true
+    "$ADB" -s 127.0.0.1:5555 shell input keyevent 223 >/dev/null 2>&1 || true
+    echo "[✔] 模拟器已休眠待命，显存已释放，容器保持运行。"
 }
 
 restart_emu() {
@@ -80,7 +97,12 @@ restart_emu() {
 }
 
 start_game() {
-    local pkg="com.hypergryph.arknights"
+    local pkg="${1:-com.hypergryph.arknights}"
+    if [ "$pkg" = "Bilibili" ] || [ "$pkg" = "bilibili" ]; then
+        pkg="com.hypergryph.arknights.bilibili"
+    elif [ "$pkg" = "Official" ] || [ "$pkg" = "official" ]; then
+        pkg="com.hypergryph.arknights"
+    fi
     echo "[+] 启动明日方舟客户端 ($pkg)..."
     "$ADB" -s 127.0.0.1:5555 shell am start -n "$pkg/com.u8.sdk.U8UnityContext" || true
 
@@ -89,7 +111,7 @@ start_game() {
     local pid=""
     pid=$("$ADB" -s 127.0.0.1:5555 shell "pidof $pkg" 2>/dev/null | tr -d '\r\n')
     if [ -z "$pid" ]; then
-        echo "[!] 检测到方舟客户端首启未检测到进程 (可能触发冷启动时区抖动)，正在执行自动自愈重拉..."
+        echo "[!] 检测到方舟客户端首启未检测到进程，正在执行自动自愈重拉..."
         sleep 2
         "$ADB" -s 127.0.0.1:5555 shell am start -n "$pkg/com.u8.sdk.U8UnityContext" || true
         sleep 3
@@ -147,15 +169,13 @@ run_pipeline() {
         echo "[*] 检测到安卓模拟器未运行，正在按需自动拉起..."
         start_emu
         auto_stop=true
-        # 冷启动时由托管系统提前拉起方舟并执行自愈检测，让 MAA 介入时处于完全就绪状态
-        start_game
     fi
 
     echo "[*] 启动 MAA 任务: $task_type $arg2 $arg3"
     timeout --preserve-status --kill-after=15s 3000s python3 -u "$BIN_DIR/maa_runner.py" "$task_type" "$arg2" "$arg3" || true
 
     if [ "$auto_stop" = true ]; then
-        echo "[*] 任务已完成，按需停止模拟器以保护 J4105 资源..."
+        echo "[*] 任务已完成，按需停止模拟器以保护资源..."
         stop_emu
     fi
     flock -u 200
@@ -172,7 +192,7 @@ case "$1" in
         restart_emu
         ;;
     start-game)
-        start_game
+        start_game "$2"
         ;;
     status)
         show_status
@@ -196,7 +216,7 @@ case "$1" in
         echo "[!] 暂未配置独立 copilot 作业流"
         ;;
     *)
-        echo "用法: $0 {start|stop|restart|status|start-game|run-daily|run-recruit|run-fight <stage>|run-copilot <file>|update-maa|update-game}"
+        echo "用法: $0 {start|stop|restart|status|start-game [pkg]|run-daily [acc]|run-recruit [acc]|run-fight <acc> [stage]|update-maa|update-game}"
         exit 1
         ;;
 esac

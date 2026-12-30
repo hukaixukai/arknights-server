@@ -4,13 +4,13 @@ import sys
 import json
 import subprocess
 
-BASE_DIR = os.getenv("ARK_BASE_DIR", "/app")
+BASE_DIR = "/home/hukai/docker/arknights"
 MAA_DIR = os.path.join(BASE_DIR, "maa")
 BIN_DIR = os.path.join(BASE_DIR, "bin")
 CONFIG_DIR = os.path.join(BASE_DIR, "config")
 RUN_CONFIG_FILE = os.path.join(CONFIG_DIR, "run_config.json")
 DEPOT_FILE = os.path.join(MAA_DIR, "data", "DepotData.json")
-EVENT_6STAR_FILE = os.getenv("ARK_6STAR_EVENT_FILE", "/opt/arknights/data/runtime/recruit_6star_event.json")
+EVENT_6STAR_FILE = "/home/hukai/docker/hermes/data/runtime/recruit_6star_event.json"
 CTL_SCRIPT = os.path.join(BIN_DIR, "ark_service_ctl.sh")
 
 def load_run_config():
@@ -118,7 +118,7 @@ def get_6star_event(mark_read=False):
 def audit_logs():
     candidates = [
         "/opt/data/runtime/arknights_asst.log",
-        os.getenv("ARK_HERMES_RUNTIME_DIR", "/opt/arknights/data/runtime") + "/arknights_asst.log",
+        "/home/hukai/docker/hermes/data/runtime/arknights_asst.log",
         os.path.join(MAA_DIR, "asst.log"),
         os.path.join(MAA_DIR, "debug", "asst.log")
     ]

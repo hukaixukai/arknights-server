@@ -15,6 +15,7 @@ import time
 import copy
 import pathlib
 from typing import Dict, List, Tuple, Optional, Any
+from datetime import datetime, timezone, timedelta
 
 # 默认 40 分钟独占窗口
 DEFAULT_WINDOW_MINUTES = 40
@@ -81,7 +82,7 @@ CHIP_DROP_OPTIONS = [
     {"value": "4001", "label": "龙门币"}
 ]
 
-def get_default_task_queue(account_name: str = "") -> List[Dict[str, Any]]:
+def get_default_task_queue(account_name: str = "", platform: str = "Official") -> List[Dict[str, Any]]:
     """
     生成 MAA 官方桌面版 TaskQueue 默认队列 (对齐 gui.new.json v6.18.0)
     - 开始唤醒：账号切换仅填尾号（需设备已手动登录过该账号）
@@ -96,7 +97,7 @@ def get_default_task_queue(account_name: str = "") -> List[Dict[str, Any]]:
             "$type": "StartUpTask",
             "Name": "开始唤醒",
             "IsEnable": True,
-            "ClientType": "Official",
+            "ClientType": platform or "Official",
             "StartGame": True,
             "AccountName": ""
         },
@@ -377,12 +378,12 @@ def get_default_copilot_config() -> Dict[str, Any]:
         "TaskList": []                 # 多作业列表 [{"Name","FilePath","IsRaid","IsChecked"}]
     }
 
-def get_default_maa_config(account_name: str = "") -> Dict[str, Any]:
+def get_default_maa_config(account_name: str = "", platform: str = "Official") -> Dict[str, Any]:
     """生成完整的 MAA 配置模板 (真实官方结构)"""
     return {
         "Version": "v6.18.0",
         "ConfigName": "Default",
-        "TaskQueue": get_default_task_queue(account_name),
+        "TaskQueue": get_default_task_queue(account_name, platform=platform),
         "Copilot": get_default_copilot_config(),
         "Toolbox": {
             "OperBoxExportFormat": "Clipboard",
@@ -397,22 +398,25 @@ def get_default_maa_config(account_name: str = "") -> Dict[str, Any]:
         }
     }
 
-def get_default_maa_timers() -> Dict[str, Any]:
+def get_default_maa_timers(exclude_acc_id: Optional[str] = None, all_existing_timers: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """
     生成 MAA 原生定时执行模板 (Timers)
-    默认预设 10:00 / 16:00 / 22:00 三个班次 (40 分钟独占)
+    默认智能避开已有冲突时段
     """
-    return {
-        "ForceScheduledStart": True,
-        "ShowWindowBeforeForceScheduledStart": False,
-        "CustomConfig": True,
-        "WindowMinutes": DEFAULT_WINDOW_MINUTES,
-        "List": [
-            {"Id": 0, "IsEnabled": True, "Config": "Default", "Hour": 10, "Minute": 0, "Remark": "早班"},
-            {"Id": 1, "IsEnabled": True, "Config": "Default", "Hour": 16, "Minute": 0, "Remark": "午班"},
-            {"Id": 2, "IsEnabled": True, "Config": "Default", "Hour": 22, "Minute": 0, "Remark": "晚班"}
-        ]
-    }
+    try:
+        return get_safe_default_maa_timers(exclude_acc_id=exclude_acc_id, all_existing_timers=all_existing_timers)
+    except Exception:
+        return {
+            "ForceScheduledStart": True,
+            "ShowWindowBeforeForceScheduledStart": False,
+            "CustomConfig": True,
+            "WindowMinutes": DEFAULT_WINDOW_MINUTES,
+            "List": [
+                {"Id": 0, "IsEnabled": True, "Config": "Default", "Hour": 10, "Minute": 0, "Remark": "早班"},
+                {"Id": 1, "IsEnabled": True, "Config": "Default", "Hour": 16, "Minute": 0, "Remark": "午班"},
+                {"Id": 2, "IsEnabled": True, "Config": "Default", "Hour": 22, "Minute": 0, "Remark": "晚班"}
+            ]
+        }
 
 # ==================== 理智作战关卡目录 (1:1 对齐 MAA 桌面版 StageManager) ====================
 # MAA 不会列出全部 616 个关卡，而是「精选常驻关卡 + 在线活动关卡」两部分组成，
@@ -560,6 +564,159 @@ def fetch_stage_activity(client_type: str = "Official", timeout: int = 12, allow
     return result
 
 
+def is_any_activity_active(client_type: str = "Official") -> Tuple[bool, str]:
+    """检查当前时间是否落在任何未过期的在线 SideStory 活动期间。返回 (is_active, activity_name)"""
+    try:
+        data = fetch_stage_activity(client_type, allow_network=False)
+        from datetime import datetime, timezone
+        now_utc = datetime.now(timezone.utc)
+        for act in data.get("activities", []):
+            st_s = act.get("utc_start")
+            exp_s = act.get("utc_expire")
+            if not (st_s and exp_s):
+                continue
+            st = datetime.strptime(st_s, "%Y/%m/%d %H:%M:%S").replace(tzinfo=timezone.utc)
+            exp = datetime.strptime(exp_s, "%Y/%m/%d %H:%M:%S").replace(tzinfo=timezone.utc)
+            if st <= now_utc <= exp:
+                return True, act.get("name", "当期活动")
+    except Exception as e:
+        pass
+    return False, ""
+
+# 关卡周轮换规则表 (0=周一, 1=周二, 2=周三, 3=周四, 4=周五, 5=周六, 6=周日)
+STAGE_ROTATION_SCHEDULE = {
+    # 芯片搜索
+    "PR-A": {0, 3, 4, 6},  # 周一、周四、周五、周日 (重装/医疗)
+    "PR-B": {0, 1, 4, 5},  # 周一、周二、周五、周六 (狙击/术师)
+    "PR-C": {2, 3, 5, 6},  # 周三、周四、周六、周日 (先锋/辅助)
+    "PR-D": {1, 2, 5, 6},  # 周二、周三、周六、周日 (近卫/特种)
+    # 资源收集
+    "CE":   {1, 3, 5, 6},  # 周二、周四、周六、周日 (龙门币)
+    "AP":   {0, 3, 5, 6},  # 周一、周四、周六、周日 (采购凭证)
+    "CA":   {1, 2, 4, 6},  # 周二、周三、周五、周日 (技巧概要)
+    "SK":   {0, 2, 4, 5},  # 周一、周三、周五、周六 (碳素)
+    "LS":   {0, 1, 2, 3, 4, 5, 6}, # 全周开放 (作战记录)
+}
+WEEKDAY_CN = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+
+
+def is_resource_collection_active(client_type: str = "Official") -> bool:
+    """检查当前是否处于全关卡开放 (狂欢/资源全开) 期间。"""
+    try:
+        data = fetch_stage_activity(client_type, allow_network=False)
+        rc = data.get("resourceCollection")
+        if isinstance(rc, dict):
+            st_s = rc.get("utc_start")
+            exp_s = rc.get("utc_expire")
+            if st_s and exp_s:
+                now_utc = datetime.now(timezone.utc)
+                st = datetime.strptime(st_s, "%Y/%m/%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                exp = datetime.strptime(exp_s, "%Y/%m/%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                if st <= now_utc <= exp:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def check_stage_activity_status(stage: str, client_type: str = "Official") -> Tuple[bool, bool, str]:
+    """
+    检查关卡是否归属于限时活动，以及活动是否处于有效开放期。
+    返回: (is_activity_stage, is_active, message)
+      - 若不是限时活动关卡: (False, True, "非活动关卡")
+      - 若是活动关卡且在有效期内: (True, True, "所属活动【xxx】进行中")
+      - 若是活动关卡但已过期/未开启: (True, False, "所属活动【xxx】已于 YYYY/MM/DD 结束")
+    """
+    try:
+        data = fetch_stage_activity(client_type, allow_network=False)
+        now_utc = datetime.now(timezone.utc)
+        target_code = str(stage).strip().upper()
+
+        for act in data.get("activities", []):
+            st_s = act.get("utc_start")
+            exp_s = act.get("utc_expire")
+            act_name = act.get("name") or act.get("key") or "限时活动"
+
+            for st_item in act.get("stages", []):
+                code = str(st_item.get("code", "")).strip().upper()
+                if code == target_code:
+                    if st_s and exp_s:
+                        st = datetime.strptime(st_s, "%Y/%m/%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                        exp = datetime.strptime(exp_s, "%Y/%m/%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                        if now_utc < st:
+                            return True, False, f"所属活动【{act_name}】尚未开启 (开启时间: {st_s})"
+                        elif now_utc > exp:
+                            return True, False, f"所属活动【{act_name}】已于 {exp_s} 结束"
+                        else:
+                            return True, True, f"所属活动【{act_name}】进行中 (截止: {exp_s})"
+                    return True, True, f"所属活动【{act_name}】"
+    except Exception:
+        pass
+    return False, True, "非活动关卡"
+
+
+def get_stage_rotation_prefix(stage: str) -> Optional[str]:
+    """提取轮换关卡前缀类别 (PR-A, PR-B, PR-C, PR-D, CE, AP, CA, SK, LS)。"""
+    s = str(stage).strip().upper()
+    for prefix in ["PR-A", "PR-B", "PR-C", "PR-D"]:
+        if s == prefix or s.startswith(prefix + "-"):
+            return prefix
+    for prefix in ["CE", "AP", "CA", "SK", "LS"]:
+        if s == prefix or s.startswith(prefix + "-"):
+            return prefix
+    return None
+
+
+def get_arknights_game_weekday(dt: Optional[datetime] = None) -> int:
+    """
+    计算明日方舟游戏内当前业务日期对应的星期几 (以北京时间 04:00 为每日换日线)。
+    返回 0=周一 .. 6=周日。
+    """
+    cst = timezone(timedelta(hours=8))
+    if dt is None:
+        dt = datetime.now(cst)
+    elif dt.tzinfo is None:
+        dt = dt.replace(tzinfo=cst)
+    game_dt = dt - timedelta(hours=4)
+    return game_dt.weekday()
+
+
+def is_stage_open_today(stage: str, client_type: str = "Official", now_dt: Optional[datetime] = None) -> Tuple[bool, str]:
+    """
+    判定指定关卡在今日是否处于开放状态：
+      1. 校验是否属于已过期或未开启的限时活动关卡；
+      2. 校验是否属于轮换关卡（芯片本 PR / 资源本 CE, AP, CA, SK），并检查全关卡狂欢日历及周计划日；
+      3. 主线、常驻关卡、剿灭等每日均开放。
+    返回: (is_open: bool, reason: str)
+    """
+    s = str(stage).strip()
+    if not s or s.upper() in ("CURRENT", "LASTBATTLE"):
+        return True, "当前关卡"
+
+    # 1. 检查限时活动关卡状态
+    is_act, act_active, act_msg = check_stage_activity_status(s, client_type)
+    if is_act and not act_active:
+        return False, act_msg
+
+    # 2. 检查周轮换关卡
+    rot_prefix = get_stage_rotation_prefix(s)
+    if rot_prefix:
+        if is_resource_collection_active(client_type):
+            return True, "全关卡狂欢活动开放中"
+
+        cur_w = get_arknights_game_weekday(now_dt)
+        allowed = STAGE_ROTATION_SCHEDULE.get(rot_prefix, set())
+        if cur_w in allowed:
+            return True, f"今日 ({WEEKDAY_CN[cur_w]}) 正常开放"
+        else:
+            allowed_names = "、".join(WEEKDAY_CN[d] for d in sorted(allowed))
+            return False, f"今日 ({WEEKDAY_CN[cur_w]}) 不开放 (开放日: {allowed_names})"
+
+    # 3. 常规常驻关卡 (主线、剿灭、已开放活动等)
+    return True, "常驻开放"
+
+
+
 def refresh_stage_activity_cache(client_type: str = "Official", timeout: int = 20) -> bool:
     """
     强制回源刷新磁盘缓存 (供 update_maa.sh 每日资源更新调用)。
@@ -606,10 +763,19 @@ def get_stage_catalog(stage_json_path: str = None, client_type: str = "Official"
     for code, label in _ANNIHILATION_VALUES:
         annih["stages"].append({"code": code, "label": f"{code}", "hint": label})
 
-    # 3) 在线活动关卡 (随资源更新)
+    # 3) 在线活动关卡 (随资源更新，自动过滤已过期活动)
     if include_activity:
         act = fetch_stage_activity(client_type=client_type)
+        now_utc = datetime.now(timezone.utc)
         for a in act.get("activities", []):
+            exp_s = a.get("utc_expire")
+            if exp_s:
+                try:
+                    exp = datetime.strptime(exp_s, "%Y/%m/%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                    if now_utc > exp:
+                        continue
+                except Exception:
+                    pass
             name = a.get("name") or a.get("key")
             tip = a.get("tip") or ""
             cat = categories.setdefault("活动/主题关卡", {"name": "活动/主题关卡", "groups": {}})
@@ -633,14 +799,14 @@ def get_stage_catalog(stage_json_path: str = None, client_type: str = "Official"
 
 
 
-def migrate_legacy_config(config_dict: Dict[str, Any], account_name: str = "") -> Dict[str, Any]:
+def migrate_legacy_config(config_dict: Dict[str, Any], account_name: str = "", platform: Optional[str] = None) -> Dict[str, Any]:
     """
     旧配置自动平滑迁移函数：
     若检测到老版本制造的非标字段（例如 DailyLimit, Stage, AnnihilationMonday 等），
     自动将其无损转换为真实的 MAA 官方字段并补全缺失默认值。
     """
     if not isinstance(config_dict, dict):
-        return get_default_maa_config(account_name)
+        return get_default_maa_config(account_name, platform=platform or "Official")
 
     cfg = copy.deepcopy(config_dict)
     cfg["Version"] = "v6.18.0"
@@ -650,7 +816,7 @@ def migrate_legacy_config(config_dict: Dict[str, Any], account_name: str = "") -
     # 1. 迁移 TaskQueue
     raw_queue = cfg.get("TaskQueue", [])
     if not isinstance(raw_queue, list) or len(raw_queue) == 0:
-        cfg["TaskQueue"] = get_default_task_queue(account_name)
+        cfg["TaskQueue"] = get_default_task_queue(account_name, platform=platform or "Official")
     else:
         migrated_queue = []
         for item in raw_queue:
@@ -673,6 +839,10 @@ def migrate_legacy_config(config_dict: Dict[str, Any], account_name: str = "") -
             if t_type == "StartUpTask":
                 m_item.setdefault("AccountName", "")
                 m_item.pop("AccountSwitchEnabled", None)
+                if platform:
+                    m_item["ClientType"] = platform
+                else:
+                    m_item.setdefault("ClientType", "Official")
 
             # 公招迁移 (精简为 3 字段)
             elif t_type == "RecruitTask":
@@ -881,37 +1051,60 @@ def format_time_span(hour: int, minute: int, duration: int) -> str:
     end_str = f"{end_total // 60:02d}:{end_total % 60:02d}"
     return f"{start_str} ~ {end_str}"
 
-def check_timers_conflict(
+def get_timer_conflicts_detail(
     target_acc_id: str,
     new_timers: Dict[str, Any],
     all_existing_timers: List[Dict[str, Any]],
     window_minutes: int = DEFAULT_WINDOW_MINUTES,
     acc_names_map: Optional[Dict[str, str]] = None
-) -> Tuple[bool, Optional[str]]:
+) -> List[Dict[str, Any]]:
     """
-    校验指定账号的新定时配置是否与全系统其他账号发生时段冲突
-    返回 (is_valid, error_message)
+    细粒度冲突嗅探：检查指定账号的定时配置中每个班次的具体冲突信息
+    返回冲突列表，每一项包含发生冲突的班次序号、时间及与哪个账号冲突
     """
     acc_names = acc_names_map or {}
     new_list = new_timers.get("List", []) if isinstance(new_timers, dict) else []
+    conflicts = []
 
-    # 1. 检查新配置内部自身是否有重叠
-    active_new = [t for t in new_list if t.get("IsEnabled")]
+    active_new = [(idx, t) for idx, t in enumerate(new_list) if t.get("IsEnabled")]
+    # 1. 检查内部自身是否有重叠
     for i in range(len(active_new)):
+        idx1, t1 = active_new[i]
+        h1, m1 = int(t1.get("Hour", 0)), int(t1.get("Minute", 0))
         for j in range(i + 1, len(active_new)):
-            t1, t2 = active_new[i], active_new[j]
-            h1, m1 = int(t1.get("Hour", 0)), int(t1.get("Minute", 0))
+            idx2, t2 = active_new[j]
             h2, m2 = int(t2.get("Hour", 0)), int(t2.get("Minute", 0))
             if check_time_slot_overlap(h1, m1, h2, m2, window_minutes, window_minutes):
                 span1 = format_time_span(h1, m1, window_minutes)
                 span2 = format_time_span(h2, m2, window_minutes)
-                return False, f"配置内部时段重叠：{span1} 与 {span2} 发生冲突，同一账号两次任务至少间隔 {window_minutes} 分钟。"
+                conflicts.append({
+                    "timer_id": t1.get("Id", idx1),
+                    "index": idx1,
+                    "hour": h1,
+                    "minute": m1,
+                    "span": span1,
+                    "conflict_with_acc_id": target_acc_id,
+                    "conflict_with_name": "本账号其他班次",
+                    "conflict_span": span2,
+                    "reason": f"与本账号班次 【{span2}】 间隔不足 {window_minutes} 分钟"
+                })
+                conflicts.append({
+                    "timer_id": t2.get("Id", idx2),
+                    "index": idx2,
+                    "hour": h2,
+                    "minute": m2,
+                    "span": span2,
+                    "conflict_with_acc_id": target_acc_id,
+                    "conflict_with_name": "本账号其他班次",
+                    "conflict_span": span1,
+                    "reason": f"与本账号班次 【{span1}】 间隔不足 {window_minutes} 分钟"
+                })
 
     # 2. 检查与其他账号的已启用定时冲突
     for other_rec in all_existing_timers:
         o_acc_id = other_rec.get("account_id")
         if o_acc_id == target_acc_id:
-            continue  # 跳过自身旧配置
+            continue
 
         o_timers_data = other_rec.get("timers") or other_rec.get("timers_json")
         if isinstance(o_timers_data, str):
@@ -927,20 +1120,155 @@ def check_timers_conflict(
         o_active = [t for t in o_list if t.get("IsEnabled")]
         o_name = acc_names.get(o_acc_id, other_rec.get("account_name", o_acc_id))
 
-        for n_t in active_new:
+        for idx, n_t in active_new:
             n_h, n_m = int(n_t.get("Hour", 0)), int(n_t.get("Minute", 0))
             for o_t in o_active:
                 o_h, o_m = int(o_t.get("Hour", 0)), int(o_t.get("Minute", 0))
                 if check_time_slot_overlap(n_h, n_m, o_h, o_m, window_minutes, o_dur):
                     n_span = format_time_span(n_h, n_m, window_minutes)
                     o_span = format_time_span(o_h, o_m, o_dur)
-                    return False, (
-                        f"时段冲突禁止保存！您设置的班次 【{n_span}】 与账号 [{o_name}] "
-                        f"已占用的独占时段 【{o_span}】 发生冲突！"
-                        f"单模拟器环境同一时段仅允许运行一个账号，请错开至少 {window_minutes} 分钟。"
-                    )
+                    conflicts.append({
+                        "timer_id": n_t.get("Id", idx),
+                        "index": idx,
+                        "hour": n_h,
+                        "minute": n_m,
+                        "span": n_span,
+                        "conflict_with_acc_id": o_acc_id,
+                        "conflict_with_name": o_name,
+                        "conflict_span": o_span,
+                        "reason": f"与账号 [{o_name}] 的独占时段 【{o_span}】 重叠冲突"
+                    })
 
+    return conflicts
+
+def check_timers_conflict(
+    target_acc_id: str,
+    new_timers: Dict[str, Any],
+    all_existing_timers: List[Dict[str, Any]],
+    window_minutes: int = DEFAULT_WINDOW_MINUTES,
+    acc_names_map: Optional[Dict[str, str]] = None
+) -> Tuple[bool, Optional[str]]:
+    """
+    校验指定账号的新定时配置是否与全系统其他账号发生时段冲突
+    返回 (is_valid, error_message)
+    """
+    conflicts = get_timer_conflicts_detail(target_acc_id, new_timers, all_existing_timers, window_minutes, acc_names_map)
+    if conflicts:
+        c = conflicts[0]
+        return False, (
+            f"时段冲突禁止保存！您设置的班次 【{c['span']}】 "
+            f"与账号 [{c['conflict_with_name']}] 独占时段 【{c['conflict_span']}】 重叠！"
+            f"单模拟器环境同一时段仅允许运行一个账号，请错开至少 {window_minutes} 分钟。"
+        )
     return True, None
+
+def get_safe_default_maa_timers(
+    exclude_acc_id: Optional[str] = None,
+    all_existing_timers: Optional[List[Dict[str, Any]]] = None,
+    window_minutes: int = DEFAULT_WINDOW_MINUTES,
+    count: int = 3
+) -> Dict[str, Any]:
+    """
+    智能分配全服互斥、安全无冲突的默认定时模板
+    优先在早、中、晚三个区间分配互斥且不与任何已有账号冲突的时段
+    """
+    if all_existing_timers is None:
+        try:
+            import db
+            all_existing_timers = db.list_all_maa_timers()
+        except Exception:
+            all_existing_timers = []
+
+    occupied_minutes = set()
+    for rec in (all_existing_timers or []):
+        if exclude_acc_id and rec.get("account_id") == exclude_acc_id:
+            continue
+        t_data = rec.get("timers") or rec.get("timers_json")
+        if isinstance(t_data, str):
+            try:
+                t_data = json.loads(t_data)
+            except Exception:
+                t_data = {}
+        if not isinstance(t_data, dict):
+            continue
+        dur = int(rec.get("window_minutes") or t_data.get("WindowMinutes") or window_minutes)
+        for t in t_data.get("List", []):
+            if t.get("IsEnabled"):
+                h = int(t.get("Hour", 0))
+                m = int(t.get("Minute", 0))
+                st = (h * 60 + m) % 1440
+                for min_offset in range(dur):
+                    occupied_minutes.add((st + min_offset) % 1440)
+
+    def is_slot_available(h: int, m: int, chosen: list) -> bool:
+        st = (h * 60 + m) % 1440
+        slot_set = set((st + i) % 1440 for i in range(window_minutes))
+        if slot_set.intersection(occupied_minutes):
+            return False
+        for ch, cm in chosen:
+            if check_time_slot_overlap(h, m, ch, cm, window_minutes, window_minutes):
+                return False
+        return True
+
+    preferred_ranges = [
+        [(8, 0), (7, 0), (9, 0), (6, 0), (10, 0), (5, 0), (8, 30), (7, 30)],
+        [(13, 0), (14, 0), (12, 0), (15, 0), (11, 0), (16, 0), (13, 30), (14, 30)],
+        [(20, 0), (21, 0), (19, 0), (18, 0), (22, 0), (23, 0), (20, 30), (21, 30)],
+    ]
+    remarks = ["早班", "午班", "晚班"]
+    chosen_slots = []
+
+    for i in range(min(count, len(preferred_ranges))):
+        cands = preferred_ranges[i]
+        found = False
+        for h, m in cands:
+            if is_slot_available(h, m, chosen_slots):
+                chosen_slots.append((h, m))
+                found = True
+                break
+        if not found:
+            start_h = 5 if i == 0 else (11 if i == 1 else 17)
+            end_h = 11 if i == 0 else (17 if i == 1 else 24)
+            for h in range(start_h, end_h):
+                for m in (0, 30):
+                    if is_slot_available(h, m, chosen_slots):
+                        chosen_slots.append((h, m))
+                        found = True
+                        break
+                if found:
+                    break
+
+    if len(chosen_slots) < count:
+        for h in range(24):
+            for m in (0, 30):
+                if is_slot_available(h, m, chosen_slots):
+                    chosen_slots.append((h, m))
+                    if len(chosen_slots) >= count:
+                        break
+            if len(chosen_slots) >= count:
+                break
+
+    chosen_slots.sort(key=lambda x: x[0] * 60 + x[1])
+
+    new_list = []
+    for idx, (h, m) in enumerate(chosen_slots):
+        rem = remarks[idx] if idx < len(remarks) else f"班次{idx+1}"
+        new_list.append({
+            "Id": idx,
+            "IsEnabled": True,
+            "Config": "Default",
+            "Hour": h,
+            "Minute": m,
+            "Remark": rem
+        })
+
+    return {
+        "ForceScheduledStart": True,
+        "ShowWindowBeforeForceScheduledStart": False,
+        "CustomConfig": True,
+        "WindowMinutes": window_minutes,
+        "List": new_list
+    }
 
 
 # ==================== 关卡名合法性校验 (服务端权威) ====================
@@ -990,7 +1318,10 @@ def validate_stage_plan(config_dict: Dict[str, Any]) -> Tuple[bool, Optional[str
         name = t.get("Name") or "理智作战"
         if not plan:
             return False, f"任务【{name}】未填写任何关卡名"
-        bad = [x for x in plan if not is_valid_stage_code(x)]
-        if bad:
-            return False, f"任务【{name}】包含非法关卡名：{', '.join(bad)}（支持 1-7 / CE-6 / PR-A-1 / Annihilation / 活动关卡代码）"
+        for x in plan:
+            if not is_valid_stage_code(x):
+                return False, f"任务【{name}】包含非法关卡名：{x}（支持 1-7 / CE-6 / PR-A-1 / Annihilation / 活动关卡代码）"
+            is_act, act_active, act_msg = check_stage_activity_status(x)
+            if is_act and not act_active:
+                return False, f"任务【{name}】关卡【{x}】{act_msg}，请更换为常驻关卡或当期有效关卡"
     return True, None
