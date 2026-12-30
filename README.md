@@ -57,6 +57,8 @@
 
 平时（绝大多数时间）只有 Web 面板在跑，内存占用约 **20MB**，CPU 基本为 0。到定时任务时段才会拉起模拟器和 MAA，此时内存峰值约 **1.8–2.5GB**，CPU 占用约 15%–35%，任务结束后立刻回落。
 
+**默认安装方式为 Docker Compose 部署**：仓库自带 `Dockerfile` 与 `docker-compose.yml`，一条命令即可拉起管理服务与无头安卓环境。
+
 最低配置：
 
 | 项目 | 要求 |
@@ -64,8 +66,8 @@
 | CPU | 2 核及以上，64 位（x86_64 或 ARM64） |
 | 内存 | 4GB（多账号建议 8GB） |
 | 存储 | 25GB 以上可用空间（安卓镜像 + 游戏本体） |
-| 系统 | Linux，内核 ≥ 5.4，需支持 `binderfs` |
-| 其他 | Docker 与 Docker Compose |
+| 系统 | Linux，内核 ≥ 5.4；使用内置 ReDroid 时需支持 `binderfs` |
+| 其他 | Docker 与 Docker Compose；以及一个**能通过 ADB 连接的 Android 环境**（内置 ReDroid、外部模拟器、真机或其他 Linux 安卓容器均可） |
 
 ---
 
@@ -95,13 +97,14 @@
                           │ 通过 ADB 发号施令
                           ▼
   ┌─────────────────────────────────────────────────┐
-  │  ④ 执行环境                                     │
-  │     ReDroid   容器里的无头 Android 11           │
-  │     MAA       图像识别、点按钮、跑任务           │
+  │  ④ 执行环境（任意暴露 ADB 的 Android）           │
+  │     内置 ReDroid 无头 Android 11 / 外部模拟器     │
+  │     / Linux 安卓容器 / 真机                      │
+  │     MAA 通过 ADB 图像识别、点按钮、跑任务         │
   └─────────────────────────────────────────────────┘
 ```
 
-用一句话概括：**你在网页上设定排班 → 系统写好定时任务 → 到点自动把安卓容器叫起来 → MAA 在容器里登号干活 → 干完存好数据、关掉容器 → 给你发条微信。**
+用一句话概括：**你在网页上设定排班 → 系统写好定时任务 → 到点自动唤醒 Android → MAA 通过 ADB 登录干活 → 干完存好数据、休眠 → 给你发条微信。**
 
 各文件职责：
 
@@ -118,6 +121,46 @@
 | `docker-compose.yml` | 一个编排文件，同时定义无头 Android 容器与管理器容器 |
 | `Dockerfile` | 构建管理器镜像（Arch + python / adb / docker / cron） |
 | `entrypoint.sh` | 管理器容器入口：起 cron、写基底定时任务、拉起 Web 面板 |
+
+---
+
+## 暴露的接口与安卓连接方式
+
+### 管理器暴露的接口
+
+`ark_web_touch` 使用 `network_mode: host`，默认监听 **8090 端口**（环境变量 `PORT` 可改），即 `http://<宿主机IP>:8090`。它对外提供：
+
+- **Web 控制台**：`web/index.html`、`web/login.html`（面板、实时投屏、账号与排班管理）。
+- **HTTP API**（需要登录会话）：
+
+| 类别 | 主要接口 |
+| :--- | :--- |
+| 认证与用户 | `/api/login`、`/api/logout`、`/api/auth_check`、`/api/register`、`/api/admin/overview`、`/api/admin/invite_code`、`/api/admin/user/delete` |
+| 账号与排班 | `/api/accounts`、`/api/accounts/add`、`/api/accounts/update`、`/api/accounts/delete`、`/api/accounts/switch`、`/api/scheduler/timeline` |
+| 任务与投屏 | `/api/task/start`、`/api/task/stop`、`/api/task/status`、`/api/maa/run`、`/api/maa/config`、`/api/maa/stages`、`/api/maa/timers`、`/api/emulator/start`、`/api/emulator/stop`、`/api/emulator_status`、`/screencap` |
+| 基建与作战 | `/api/infrast_plans`、`/api/infrast_plans/upload`、`/api/infrast_plans/delete`、`/api/infrast_plan_info`、`/api/maa/copilot/*`、`/api/depot_full`、`/api/card_logs` |
+| 通知 | `/api/notify/test`、`/api/ui/notifications`、`/api/ui/notifications/ack` |
+
+> 面板默认只绑定到本机所在网络，若需外网访问，推荐用 Cloudflare Tunnel 指向 `localhost:8090`，不要把 8090 直接暴露到公网。
+
+### 操作安卓的通道：ADB
+
+管理器**不依赖特定模拟器 SDK，只通过 ADB 操作 Android**：
+
+- `ADB_BIN`：adb 可执行文件路径，默认使用镜像内置的 `/usr/bin/adb`。
+- `ADB_TARGET`：ADB 设备地址，默认 `127.0.0.1:5555`。启动时 `bin/maa_runner.py` 与 `bin/web_touch.py` 会执行 `adb devices`，优先匹配 `ADB_TARGET`，否则自动选取已连接的 `127.0.0.1:5555` 或第一个 `device` 状态设备；未发现设备时会尝试 `adb connect 127.0.0.1:5555`。
+- 所有交互都走标准 ADB：`adb shell input / am / pm / dumpsys / screencap`、`adb exec-out screencap`、`adb root`，以及 MAA 的 `asst.connect(ADB_BIN, ADB_TARGET)`。
+
+因此**只要对端 Android 暴露了 ADB，就能接入本系统**，不限于仓库自带的 ReDroid：
+
+| Android 来源 | 接入方式 |
+| :--- | :--- |
+| 仓库自带 ReDroid（默认） | `docker-compose.yml` 将其 ADB 映射到 `127.0.0.1:5555`，管理器与它在同一 host 网络，无需额外配置 |
+| 其他 Linux 安卓容器（如另一台 ReDroid / redroid-x） | 把该容器的 ADB 端口映射到宿主机（例如 `127.0.0.1:5556:5555`），在 `docker-compose.yml` 中将 `ADB_TARGET` 改为 `127.0.0.1:5556`；也可删除仓库里的 `redroid` 服务 |
+| 外部模拟器 / 真机（网络 ADB） | 在对应设备开启 `adb tcpip 5555`，设置 `ADB_TARGET=<设备IP>:5555`，并确保管理器容器能访问该地址 |
+| USB 连接的设备 | 将 USB 设备挂进管理器容器，`ADB_TARGET` 留空或设为 `emulator-5554` 等 `adb devices` 中的序列号 |
+
+`docker.sock` 挂载**仅用于启停随仓库附带的 `redroid_arknights` 容器**（面板里的启动/休眠模拟器、自动更新时拉起模拟器）。若改用外部 Android，可以不挂 `/var/run/docker.sock` 并删除 `redroid` 服务，但面板中依赖 Docker 的「启动/停止模拟器」按钮将不可用；任务调度、ADB 操作与 MAA 流水线仍正常工作。
 
 ---
 
@@ -195,7 +238,7 @@
 - `bin/update_maa.sh` —— 拉取 MAA 特征库，并比对 GitHub 最新 Release，有新版就热替换核心库（旧版备份到 `maa/backup/`）。
 - `bin/update_arknights.sh` —— 探测官方 CDN 的最新游戏版本号，与模拟器内已装版本比对，不一致就下载并用 `install -r` 无损覆盖安装，**保留登录凭据**，完成后推送通知。
 
-两者都会在需要时自动拉起模拟器、结束后归位休眠。配置方法见[部署步骤](#5-配置自动更新可选推荐)。
+两者都会在需要时自动拉起模拟器、结束后归位休眠。配置方法见[定时任务与自动更新](#5-定时任务与自动更新可选推荐)。
 
 ### 5. 班次调度与抢占
 
@@ -219,9 +262,9 @@
 
 ## 部署步骤
 
-### 1. 启用内核 binderfs 支持
+### 1. （仅内置 ReDroid 需要）启用内核 binderfs 支持
 
-ReDroid 依赖内核的 `binderfs`。先检查：
+如果使用仓库自带的 ReDroid 容器，它依赖内核的 `binderfs`。先检查：
 
 ```bash
 ls -l /dev/binderfs
@@ -237,21 +280,21 @@ sudo mount -t binder binder /dev/binderfs
 
 需要开机自动执行的话，把上面三行写进 `/etc/rc.local`。
 
+> 如果你打算接入**已有的外部 Android**（模拟器、其他 Linux 安卓容器或真机），可以跳过这一步，并删除 `docker-compose.yml` 中的 `redroid` 服务。
+
 ### 2. 克隆项目并生成配置
 
-先把项目放到宿主机上一个固定的部署目录，后续会把它挂载进容器：
+把仓库克隆到宿主机上任意固定目录（后面所有路径都相对该目录，无需修改 `docker-compose.yml`）：
 
 ```bash
-sudo mkdir -p /srv/docker/containers/arknights
-sudo mkdir -p /srv/docker/volumes/arknights/data
 git clone https://github.com/hukaixukai/arknights-server.git
-sudo cp -r arknights-server/. /srv/docker/containers/arknights/
-cd /srv/docker/containers/arknights
+cd arknights-server
 
 cp config/accounts.example.json config/accounts.json
 cp config/system_settings.example.json config/system_settings.json
 cp config/users.example.json config/users.json
 cp config/secrets.example.json config/secrets.json
+cp config/default_plan.example.json config/default_plan.json
 ```
 
 然后按注释填写 `config/*.json`。管理员的密码哈希可以这样生成：
@@ -260,63 +303,67 @@ cp config/secrets.example.json config/secrets.json
 python3 -c "import hashlib; print(hashlib.sha256('你的密码'.encode()).hexdigest())"
 ```
 
-把输出填进 `users.json` 的 `password_hash`。`accounts.example.json` 里的 `infrast.plan_file` 指向 `config/default_plan.example.json`，这是一份三班次示例排班表，可直接改名使用或替换成自己导出的排班文件。
+把输出填进 `users.json` 的 `password_hash`。`accounts.example.json` 里的 `infrast.plan_file` 指向 `default_plan.json`，即上面复制出的示例三班次排班表，也可以替换成自己导出的排班文件。
 
 `config/secrets.json` 用于集中存放全局敏感项（如 WxPusher 应用 Token、通知里「打开控制台」按钮指向的地址），避免密钥硬编码进源码。也可以改用同名大写环境变量覆盖（`WXPUSHER_APP_TOKEN`、`CONSOLE_URL`），环境变量优先级更高。
 
 > 注意：`config/` 下的真实配置文件（`accounts.json`、`users.json`、`secrets.json` 等）已在 `.gitignore` 中排除，不会被提交。`users.example.json` 里预置了一个随机生成的管理员密码，请按上面的命令换成自己的。
 
-### 3. 构建并启动（双容器）
+### 3. Docker 部署（默认安装方式，一条命令启动）
 
-本系统由**两个 Docker 容器**组成，用同一个 `docker-compose.yml` 编排：
+仓库用 `docker-compose.yml` 编排两个容器：
 
 | 容器 | 镜像 | 职责 |
 | --- | --- | --- |
-| `redroid_arknights` | `erstt/redroid:11.0.0_ndk_ChromeOS` | 无头 Android 11，跑游戏与 MAA |
-| `ark_web_touch` | `arknights-manager:latest` | Web 控制台 + 调度器 + MAA 执行器（Arch 基础镜像，内置 python / adb / docker / cron） |
+| `redroid_arknights` | `erstt/redroid:11.0.0_ndk_ChromeOS` | 无头 Android 11，通过 ADB 暴露给管理器（可替换为外部 Android） |
+| `ark_web_touch` | `arknights-manager:latest`（由 `Dockerfile` 本地构建） | Web 控制台 + 调度器 + MAA 执行器（Arch 基础镜像，内置 python / adb / docker / cron） |
 
-管理器镜像是**从仓库里的 `Dockerfile` 本地构建**的，所以要先 build 再 up：
+在项目目录执行：
 
 ```bash
-# 1) 构建管理器镜像（Arch + python/adb/docker/cron，首次约几分钟）
-docker compose build ark_manager
-
-# 2) 一次性拉起两个容器
-docker compose up -d
+docker compose up -d --build
 ```
 
-浏览器打开 `http://<小主机IP>:8090` 即可访问。
+首次部署后**手动执行一次 MAA 更新**（拉取 `asst` Python 绑定与特征库；否则当天 04:30 定时更新之前，任务会因缺少 `asst` 失败）：
 
-**为什么是双容器而不是把安卓塞进同一个容器？** Android 容器需要 `privileged` 与 `binderfs` 设备，必须独立运行；管理器容器则通过挂载 `/var/run/docker.sock` 去控制安卓容器的启停，两者职责清晰、互不污染。管理器采用 `network_mode: host` + `pid: host`，这样它才能在同一网络命名空间里 `adb connect 127.0.0.1:5555`，并用 `pid: host` 精准回收模拟器残留子进程。
+```bash
+docker exec -it ark_web_touch /app/bin/update_maa.sh
+```
 
-`docker-compose.yml` 里两个容器用到的关键挂载：
+之后浏览器打开 `http://<小主机IP>:8090` 即可访问。
 
-- `/dev/binderfs` → Android 容器的 binder 依赖（见第 1 步）；
-- `/dev/dri/card0`、`/dev/dri/renderD128` → 可选 GPU 直通；
-- `/srv/docker/containers/arknights` → `/app`：管理器容器的代码与配置目录（就是第 2 步那个目录）；
-- `/srv/docker/volumes/arknights/data` → Android 容器的 `/data`，同时挂进管理器容器的 `/app/data`，用于存放账号存档与运行数据；
-- `/var/run/docker.sock` → 让管理器容器能启停安卓容器。
+**为什么是双容器而不是把安卓塞进同一个容器？** Android 容器需要 `privileged` 与 `binderfs` 设备，必须独立运行；管理器容器只通过 ADB 与它通信，必要时才通过 `/var/run/docker.sock` 控制其启停。管理器采用 `network_mode: host` + `pid: host`，以便在同一网络命名空间里 `adb connect 127.0.0.1:5555`，并用 `pid: host` 精准回收残留子进程。
 
-> ADB 已内置于管理器镜像（`android-tools`），**无需把宿主机的 adb 映射进容器**。若你的设备路径或端口不同，改 `docker-compose.yml` 里的 `ADB_TARGET` 与 `devices` 即可。
+`docker-compose.yml` 的关键挂载（全部使用相对路径，跟着仓库目录走）：
+
+- `./:/app:rw` → 管理器容器的代码与配置目录；
+- `./data:/data` 与 `./data:/app/data:rw` → Android 容器的 `/data`、账号存档与运行数据；
+- `/dev/binderfs` → 内置 ReDroid 的 binder 依赖（见第 1 步）；
+- `/var/run/docker.sock` → 仅用于启停内置 `redroid` 容器；
+- GPU 直通 `/dev/dri/*` 默认注释掉，有核显且路径匹配时可取消注释。
+
+> ADB 已内置于管理器镜像（`android-tools`），**无需把宿主机的 adb 映射进容器**。若接入外部 Android，改 `docker-compose.yml` 里的 `ADB_TARGET` 即可，详见[暴露的接口与安卓连接方式](#暴露的接口与安卓连接方式)。
 
 ### 4. 目录结构
 
 ```
-/srv/docker/containers/arknights/     # 管理器容器的工作目录（挂载为 /app）
+arknights-server/                     # 项目目录（整体挂载为管理器的 /app）
 ├── bin/                              # 全部 Python 脚本与 shell 工具
 ├── config/                           # 账号、用户、密钥等配置（真实文件不入库）
 │   ├── accounts.json                 #   账号与排班
 │   ├── users.json                    #   登录用户与密码哈希
 │   ├── secrets.json                  #   全局密钥（WxPusher Token 等）
-│   ├── arknights.db                  #   SQLite 运行时数据库（自动生成）
-│   └── default_plan.example.json     #   示例排班表
+│   ├── default_plan.json             #   基建排班表
+│   └── arknights.db                  #   SQLite 运行时数据库（自动生成）
+├── web/                              # 控制台前端页面
+├── data/                             # Android 数据与账号存档（自动生成）
 ├── maa/                              # MAA 核心与特征库（自动下载/更新）
 ├── docker-compose.yml
 ├── Dockerfile
 └── entrypoint.sh
 ```
 
-提交到 GitHub 的只有代码、示例配置与编排文件；`config/` 下的真实配置、`maa/` 下的下载产物、`data/` 下的运行数据都被 `.gitignore` 排除。
+提交到 GitHub 的只有代码、示例配置与编排文件；`config/` 下的真实配置、`maa/` 与 `data/` 下的下载产物和运行数据都被 `.gitignore` 排除。
 
 ### 5. 定时任务与自动更新（可选，推荐）
 
@@ -430,20 +477,23 @@ docker exec -it ark_web_touch adb devices
 
 **Q：`docker compose up` 报错找不到镜像 `arknights-manager:latest`？**
 
-管理器镜像是本地构建的，必须先 build 再 up：
+管理器镜像由仓库里的 `Dockerfile` 本地构建，直接用 `--build` 启动即可：
 
 ```bash
-docker compose build ark_manager
-docker compose up -d
+docker compose up -d --build
 ```
 
 **Q：需要 GPU 硬件加速吗？没有独显能跑吗？**
 
-不是必需。`docker-compose.yml` 里默认映射了 `/dev/dri/*` 做 GPU 直通，如果你的小主机没有核显或设备路径不同，删掉 `devices` 那两行即可，ReDroid 会退回软件渲染，速度慢一些但能正常跑。
+不是必需。`docker-compose.yml` 里 GPU 直通（`/dev/dri/*`）默认已注释，ReDroid 直接走软件渲染；若你的宿主机有匹配的核显设备，取消 `devices` 两行注释即可开启硬件加速。
+
+**Q：能不跑仓库自带的 ReDroid，接我已有的模拟器或 Linux 安卓容器吗？**
+
+可以。管理器只通过 **ADB** 操作 Android，不绑定具体模拟器：把外部 Android 的 ADB 端口暴露出来（如 `127.0.0.1:5556` 或 `<设备IP>:5555`），然后在 `docker-compose.yml` 里把 `ADB_TARGET` 改成该地址，并删除 `redroid` 服务即可。注意面板里依赖 Docker 的「启动/停止模拟器」按钮只适用于内置 ReDroid，详见[暴露的接口与安卓连接方式](#暴露的接口与安卓连接方式)。
 
 **Q：两个容器分别是什么？为什么不能合并成一个？**
 
-`redroid_arknights` 是无头 Android（需 `privileged` + `binderfs` 设备），`ark_web_touch` 是 Web 管理器（需挂载 `docker.sock` 去启停安卓容器、`pid: host` 去回收残留进程）。两者权限与生命周期不同，分开跑更干净、也便于各自重启。
+`redroid_arknights` 是无头 Android（需 `privileged` + `binderfs` 设备），`ark_web_touch` 是 Web 管理器（需挂载 `docker.sock` 去启停内置安卓容器、`pid: host` 去回收残留进程）。两者权限与生命周期不同，分开跑更干净、也便于各自重启。若使用外部 Android，可只保留 `ark_web_touch`。
 
 **Q：为什么任务跑完模拟器就关了？我想一直开着。**
 

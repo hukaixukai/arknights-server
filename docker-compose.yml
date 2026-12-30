@@ -1,25 +1,27 @@
 name: arknights
 services:
+  # 默认附带 ReDroid 无头 Android 11，通过 ADB(127.0.0.1:5555) 暴露给管理器。
+  # 若你已有其他模拟器或 Linux 安卓容器暴露 ADB，可删除本服务并把 ADB_TARGET 指向它。
   redroid:
     image: erstt/redroid:11.0.0_ndk_ChromeOS
     container_name: redroid_arknights
     privileged: true
     restart: unless-stopped
     # ── 核心资源上限防护 ──
-    # 限制 CPU 上限：最多允许使用 3 个核心 (300%)，保留另外 5 个物理核心给宿主机
     cpus: 3.0
-    # 限制内存上限：硬上限 4096MB，软保障 2048MB，杜绝内存耗尽导致宿主机 OOM
     mem_limit: 4096m
     mem_reservation: 2048m
     # ──────────────────────
     ports:
       - "127.0.0.1:5555:5555"
     volumes:
-      - /vol1/docker/volumes/arknights/data:/data
+      - ./data:/data
       - /dev/binderfs:/dev/binderfs
-    devices:
-      - /dev/dri/card1:/dev/dri/card0
-      - /dev/dri/renderD128:/dev/dri/renderD128
+    # 可选 GPU 直通：若宿主机没有 /dev/dri/card1 或 /dev/dri/renderD128，
+    # 保持下面两行注释即可，ReDroid 会退回软件渲染。
+    # devices:
+    #   - /dev/dri/card1:/dev/dri/card0
+    #   - /dev/dri/renderD128:/dev/dri/renderD128
     command:
       - androidboot.redroid_width=1280
       - androidboot.redroid_height=720
@@ -31,6 +33,7 @@ services:
       - ro.sf.lcd_density=240
 
   ark_manager:
+    build: .
     image: arknights-manager:latest
     container_name: ark_web_touch
     restart: unless-stopped
@@ -45,9 +48,11 @@ services:
     environment:
       - PORT=8090
       - ADB_BIN=/usr/bin/adb
+      # 管理器通过 ADB 连接安卓；改成任意暴露 ADB 的地址即可（如 192.168.1.10:5555）
       - ADB_TARGET=127.0.0.1:5555
       - ARK_BASE_DIR=/app
     volumes:
+      # 仅用于启停随仓库附带的 redroid 容器；若使用外部安卓可不挂载
       - /var/run/docker.sock:/var/run/docker.sock
-      - /vol1/docker/containers/arknights:/app:rw
-      - /vol1/docker/volumes/arknights/data:/app/data:rw
+      - ./:/app:rw
+      - ./data:/app/data:rw
